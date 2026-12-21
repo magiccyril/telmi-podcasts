@@ -34,17 +34,18 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import unicodedata
 import uuid
 from pathlib import Path
 from typing import Optional
 
 from download_podcast import (
-    assign_stems, dedupe_episodes, episode_order, filter_episodes, find_existing, get_show_id, normalize, pick_show_interactively,
+    assign_stems, dedupe_episodes, download_file, episode_order, filter_episodes, find_existing, get_show_id, normalize, pick_show_interactively,
     radiofrance_episodes, rss_episodes, safe_folder_name, sync_folder,
 )
 from generate_pack import DEFAULT_QUESTION, build_grouped_pack, build_pack, pack_slug
-from intro import save_reference, trim_folder
+from intro import cut_manually, save_reference, trim_by_witnesses, trim_folder
 
 ROOT = Path(__file__).parent
 CONFIG = ROOT / "podcasts.json"
@@ -103,8 +104,46 @@ def taken_by_siblings(section: dict, sections: list, cache: dict) -> set:
     return taken
 
 
+class Witnesses:
+    """Témoins pour la mesure des pubs (`"ads": "witness"`) : d'autres épisodes du même flux,
+    téléchargés au même moment que les nouveaux, donc avec la même pub. Une seule fois par flux et
+    par exécution, et seulement s'il y a un épisode à traiter. Pris parmi les épisodes que le pack
+    ne retient pas, pour ne jamais comparer un épisode à lui-même ni à sa propre série."""
+    COUNT = 2
+
+    def __init__(self):
+        self.dir: Optional[Path] = None
+        self.by_feed: dict = {}
+
+    def get(self, source: dict, cache: dict, avoid: set) -> list:
+        key = source_key(source)
+        if key not in self.by_feed:
+            _, _, episodes = fetch(source, cache)
+            if self.dir is None:
+                self.dir = Path(tempfile.mkdtemp(prefix="telmi-temoins-"))
+            found = []
+            for ep in episodes:  # du plus récent au plus ancien
+                if ep["title"] in avoid:
+                    continue
+                url = ep["audio"]() if callable(ep["audio"]) else ep["audio"]
+                if not url:
+                    continue
+                dest = self.dir / f"{len(self.by_feed)}_{len(found)}.audio"
+                download_file(url, dest)
+                found.append(dest)
+                if len(found) == self.COUNT:
+                    break
+            print(f"     (témoins pour la mesure des pubs : {len(found)} épisode(s) téléchargé(s))")
+            self.by_feed[key] = found
+        return self.by_feed[key]
+
+    def cleanup(self) -> None:
+        if self.dir:
+            shutil.rmtree(self.dir, ignore_errors=True)
+
+
 def sync_source(source: dict, args, cache: dict, indent: str = "  ", skip: Optional[set] = None,
-                order: Optional[str] = None):
+                order: Optional[str] = None, ads: Optional[str] = None, ad_ctx: Optional[dict] = None):
     """Télécharge les épisodes d'une source (un pack simple ou une section) dans son dossier et
     coupe les pubs si un générique est connu. `skip` : titres à ignorer (section « reste »).
     Renvoie (dossier, nombre de fichiers ajoutés ou modifiés), ou None si la source n'a rien donné."""
@@ -133,11 +172,19 @@ def sync_source(source: dict, args, cache: dict, indent: str = "  ", skip: Optio
             print(f"{indent}  + {ep['title']}")
         if len(missing) > 10:
             print(f"{indent}  … et {len(missing) - 10} autre(s)")
+        if source.get("ads", ads) == "witness":
+            print(f"{indent}  (pub mesurée par témoins après téléchargement)")
         return out_dir, len(missing)
 
     changed = sync_folder(episodes, out_dir, cover)
     if source.get("intro"):
         changed += trim_folder(out_dir, ROOT / source["intro"], indent)
+    elif source.get("ads", ads) == "witness" and ad_ctx is not None:
+        trimmed, unresolved = trim_by_witnesses(
+            out_dir, lambda: ad_ctx["witnesses"].get(source, cache, ad_ctx["avoid"]), indent)
+        changed += trimmed
+        if unresolved:
+            ad_ctx["alerts"].append((ad_ctx["pack"], source["title"], out_dir, unresolved))
     return out_dir, changed
 
 
@@ -295,9 +342,21 @@ def main() -> None:
                              "les pubs qui le précèdent sont coupées dans tous les épisodes")
     parser.add_argument("--from", dest="intro_from", type=Path, metavar="MP3",
                         help="avec --intro : épisode où le générique a été repéré")
+    parser.add_argument("--cut", nargs=2, metavar=("SECONDE", "MP3"),
+                        help="couper à la main tout ce qui précède SECONDE dans MP3 (pub non mesurée), "
+                             "puis régénérer le pack avec --force")
     parser.add_argument("--install", type=Path, metavar="CARTE_SD",
                         help="copier sur la carte SD de la Miyoo les packs absents ou plus récents")
     args = parser.parse_args()
+
+    if args.cut:
+        mp3 = Path(args.cut[1])
+        if not mp3.is_file():
+            raise SystemExit(f"Fichier introuvable : {mp3}")
+        cut_manually(mp3, float(args.cut[0]))
+        print(f"Coupé avant {float(args.cut[0]):g} s : {mp3.name}\n"
+              f"Régénère ensuite le pack : python3 update.py --force \"<pack>\"")
+        return
 
     # Ne jamais créer le dossier : partage SMB non monté = /Volumes/Media absent, et on écrirait
     # les MP3 sur le disque local du Mac sans s'en rendre compte.
@@ -337,11 +396,20 @@ def main() -> None:
     cache: dict = {}
     built, failed = [], []
     to_sort = []  # (pack, section « reste », nombre d'épisodes arrivés)
+    witnesses = Witnesses()
+    ad_alerts: list = []  # (pack, section, dossier, fichiers dont la pub n'a pas été mesurée)
 
     for entry in entries_todo:
         title = entry["title"]
         print(f"\n=== {title}")
         sections = entry.get("sections")
+        ad_ctx = None
+        if any(src.get("ads", entry.get("ads")) == "witness" for src in sections or [entry]):
+            avoid = set()  # titres retenus par le pack : jamais pris comme témoins
+            for src in sections or [entry]:
+                _, _, eps = fetch(src, cache)
+                avoid |= {ep["title"] for ep in filter_episodes(eps, src.get("include"), src.get("exclude"))}
+            ad_ctx = {"witnesses": witnesses, "avoid": avoid, "alerts": ad_alerts, "pack": title}
         try:
             if sections:
                 synced = []
@@ -351,13 +419,13 @@ def main() -> None:
                     # Alerte seulement pour ce qui arrive après le premier téléchargement
                     known = source_dir(section, args.data).is_dir()
                     result = sync_source(section, args, cache, indent="     ", skip=skip,
-                                         order=entry.get("order"))
+                                         order=entry.get("order"), ads=entry.get("ads"), ad_ctx=ad_ctx)
                     if result:
                         synced.append((section["title"], *result))
                         if section.get("others") and known and result[1]:
                             to_sort.append((title, section["title"], result[1]))
             else:
-                result = sync_source(entry, args, cache)
+                result = sync_source(entry, args, cache, ad_ctx=ad_ctx)
                 synced = [(title, *result)] if result else []
         except Exception as e:
             print(f"  Erreur de lecture de la source : {e}")
@@ -391,6 +459,15 @@ def main() -> None:
         save_config(load_config_merge(entry))
         built.append(zip_path)
 
+    witnesses.cleanup()
+    if ad_alerts:
+        print("\n" + "=" * 40)
+        print("Pub non mesurée, épisode laissé intact : écoute le début et coupe à la main.")
+        for pack, section, folder, names in ad_alerts:
+            for name in names:
+                print(f"  {pack} › {section} : {name}")
+                print(f"    python3 update.py --cut <seconde du début de l'histoire> \"{folder / name}\"")
+        print("  Puis : python3 update.py --force \"<pack>\"")
     if to_sort:
         print("\n" + "=" * 40)
         print("Épisodes non classés (aucun mot-clé ne les prévoit), à ranger dans un thème si besoin :")

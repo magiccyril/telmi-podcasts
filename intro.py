@@ -137,3 +137,90 @@ def trim_folder(folder: Path, ref: Path, indent: str = "  ") -> int:
     if missing:
         print(f"{indent}⚠ générique introuvable, épisode laissé intact : {', '.join(missing)}")
     return trimmed
+
+
+# --- Pubs sans générique : mesure par témoins ---
+#
+# Certaines séries n'ont pas de générique (« Encore une histoire ») : l'histoire commence juste
+# après la pub. On compare alors l'épisode à des « témoins », d'autres épisodes du même flux
+# téléchargés au même moment : la plateforme (Acast…) y a inséré la même pub. Le passage commun
+# en tête, à la même position, est la pub.
+
+WIN = 20               # fenêtres de 1 s, plus précises que les 5 s du générique
+AD_MIN, AD_MAX = 10, 90
+AGREE = 3.0            # deux témoins qui mesurent la pub doivent s'accorder à 3 s près
+
+
+def _windows_1s(path: Path, duration: float = 150) -> np.ndarray:
+    feat = _features(_decode(path, duration=duration))
+    if len(feat) < WIN:
+        return np.zeros((0, WIN * 31))
+    w = np.lib.stride_tricks.sliding_window_view(feat, (WIN, feat.shape[1]))[:, 0]
+    w = w.reshape(len(w), -1).astype(np.float64)
+    w -= w.mean(1, keepdims=True)
+    sd = w.std(1, keepdims=True)
+    return np.where(sd > 0.05, w / np.maximum(sd, 1e-6), 0.0)  # silence : jamais d'accord
+
+
+def shared_prefix(mp3: Path, witness: Path) -> float:
+    """Durée (s) du passage identique en tête de `mp3` et de `witness`, à la même position
+    (±0,2 s), par pas de 0,25 s. 0 si les deux ne commencent pas pareil."""
+    F, R = _windows_1s(mp3), _windows_1s(witness)
+    n = min(len(F), len(R))
+    if not n:
+        return 0.0
+    ok = np.array([max(float(F[i] @ R[j]) / F.shape[1] for j in range(max(0, i - 4), min(n, i + 5))) >= THRESHOLD
+                   for i in range(0, n, 5)])
+    end = 0.0
+    for k in range(len(ok)):
+        if ok[k]:
+            end = (k * 5 + WIN) * HOP / SR
+        elif end > 0 and not ok[k:k + 12].any():  # 3 s sans correspondance : fin de la pub
+            break
+    return end
+
+
+def measure_ad(mp3: Path, witnesses: list) -> tuple:
+    """(durée de la pub ou None, mesures brutes). La pub est souvent faite de plusieurs spots :
+    un témoin peut n'en partager qu'un (~14 s), d'où la plus grande mesure plausible. Si deux
+    témoins donnent deux durées plausibles différentes, on ne tranche pas."""
+    values = [shared_prefix(mp3, w) for w in witnesses]
+    good = [v for v in values if AD_MIN <= v <= AD_MAX]
+    if not good or max(good) - min(good) > AGREE:
+        return None, values
+    return max(good), values
+
+
+def _tagged(mp3: Path) -> bool:
+    try:
+        return ID3(mp3).get(f"TXXX:{TAG}") is not None
+    except Exception:
+        return False
+
+
+def trim_by_witnesses(folder: Path, get_witnesses, indent: str = "  ") -> tuple:
+    """Coupe la pub des MP3 jamais examinés (sans tag `telmi_intro`), mesurée par témoins.
+    `get_witnesses()` ne télécharge les témoins que s'il y a un épisode à traiter. Renvoie
+    (nombre de fichiers coupés, noms des fichiers dont la pub n'a pas pu être mesurée)."""
+    todo = [mp3 for mp3 in sorted(folder.glob("*.mp3")) if not _tagged(mp3)]
+    if not todo:
+        return 0, []
+    witnesses = get_witnesses()
+    trimmed, unresolved = 0, []
+    for mp3 in todo:
+        ad, values = measure_ad(mp3, witnesses)
+        if ad is None:
+            unresolved.append(mp3.name)
+            _mark(mp3, "temoins pub non mesurée " + " ".join(f"{v:.1f}" for v in values))
+            continue
+        trim_file(mp3, ad - MARGIN)
+        _mark(mp3, f"temoins {ad:.2f} coupe auto")
+        trimmed += 1
+        print(f"{indent}✂ {ad - MARGIN:.1f} s de pub coupées (témoins) : {mp3.name}")
+    return trimmed, unresolved
+
+
+def cut_manually(mp3: Path, start: float) -> None:
+    """Coupe tout ce qui précède `start` (le début du contenu, repéré à l'écoute)."""
+    trim_file(mp3, max(0.0, start - MARGIN))
+    _mark(mp3, f"manuel {start:.2f} coupe manuelle (--cut)")
