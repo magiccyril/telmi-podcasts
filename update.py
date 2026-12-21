@@ -390,6 +390,9 @@ def install_packs(entries: list, data: Path, sd: Path) -> None:
 def main() -> None:
     # Affichage ligne par ligne, même quand la sortie passe par un pipe (`| tee update.log`)
     sys.stdout.reconfigure(line_buffering=True)
+    # Fichiers modifiables par le groupe : le Mac (SMB, compte cyril) et Harbour (NFS, compte
+    # media) écrivent dans le même dossier, dont le groupe commun est media
+    os.umask(0o002)
     parser = argparse.ArgumentParser(description="Met à jour les packs Telmi déclarés dans podcasts.json")
     parser.add_argument("names", nargs="*", help="ne traiter que les packs dont le titre contient ces mots")
     parser.add_argument("--dry-run", action="store_true", help="afficher les épisodes retenus sans rien télécharger")

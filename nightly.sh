@@ -3,6 +3,7 @@
 # Chaque nuit a son journal dans $TELMI_DATA/logs/ (le futur backoffice les lira).
 # Pour une mise à jour tout de suite : docker exec telmi-podcasts python3 update.py
 set -u
+umask 002  # journaux modifiables par le groupe media, comme les fichiers d'update.py
 
 HOUR="${TELMI_HOUR:-05:00}"
 LOGS="${TELMI_DATA:-/data}/logs"
