@@ -1,0 +1,22 @@
+# Stack Harbour : ce dépôt est monté en sous-module dans homelab (host-harbour/telmi-podcasts).
+# Un push de homelab qui déplace le sous-module reconstruit l'image et recrée le conteneur.
+services:
+  telmi-podcasts:
+    build: .
+    container_name: telmi-podcasts
+    restart: unless-stopped
+    # tini comme PID 1 : docker stop interrompt le sleep tout de suite au lieu d'attendre 10 s
+    init: true
+    # Pas root. Côté NAS, le partage NFS est en Mapall `media` (comme les autres partages
+    # médias) : toutes les écritures y sont faites sous ce compte, quel que soit l'uid d'ici.
+    user: "1000:1000"
+    environment:
+      TZ: Europe/Paris
+      # Pas entre 2 h et 4 h : scrub du dimanche et snapshots du NAS (incident du 2026-11-08)
+      TELMI_HOUR: "05:00"
+    volumes:
+      # Partage NFS de tank/media/stories (env/mounts/truenas-stories.env dans homelab)
+      - /mnt/truenas/stories/telmi:/data
+    # Pics pendant les conversions ffmpeg et la synthèse vocale ; rien d'autre le reste du temps
+    mem_limit: 1g
+    cpus: 2

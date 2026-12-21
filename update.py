@@ -48,10 +48,71 @@ from generate_pack import DEFAULT_QUESTION, build_grouped_pack, build_pack, pack
 from intro import cut_manually, save_reference, trim_by_witnesses, trim_folder
 
 ROOT = Path(__file__).parent
-CONFIG = ROOT / "podcasts.json"
-INTROS = "intros"  # extraits de générique, à côté de podcasts.json
-# MP3 et packs : dataset TrueNAS tank/media/stories, vu par le partage SMB « Media ».
+# MP3 et packs : dataset TrueNAS tank/media/stories, vu par le partage SMB « Media » sur le Mac,
+# par NFS dans le conteneur de Harbour (TELMI_DATA=/data).
 DEFAULT_DATA = Path(os.environ.get("TELMI_DATA", "/Volumes/Media/stories/telmi"))
+# podcasts.json et intros/ vivent dans le dossier de données, plus dans le dépôt : le Mac et
+# Harbour partagent ainsi la même configuration (fixé par use_data()).
+CONFIG_DIR = DEFAULT_DATA
+CONFIG = CONFIG_DIR / "podcasts.json"
+INTROS = "intros"  # extraits de générique, à côté de podcasts.json
+LOCK_NAME = ".update.lock"
+LOCK_STALE_HOURS = 12
+
+
+def use_data(data: Path) -> None:
+    """Prend podcasts.json et intros/ dans `data`. Au premier lancement, les y copie depuis le
+    dépôt (ancien emplacement), sans jamais écraser un fichier déjà présent."""
+    global CONFIG_DIR, CONFIG
+    CONFIG_DIR, CONFIG = data, data / "podcasts.json"
+    if CONFIG.is_file():
+        return
+    legacy = ROOT / "podcasts.json"
+    if not legacy.is_file():
+        raise SystemExit(f"Configuration introuvable : {CONFIG}")
+    shutil.copyfile(legacy, CONFIG)
+    copied = 0
+    for wav in sorted((ROOT / INTROS).glob("*.wav")):
+        dest = data / INTROS / wav.name
+        if not dest.exists():
+            dest.parent.mkdir(exist_ok=True)
+            shutil.copyfile(wav, dest)
+            copied += 1
+    print(f"Configuration copiée du dépôt vers {data} : podcasts.json et {copied} générique(s).\n"
+          f"C'est désormais celle-ci qui fait foi.")
+
+
+class UpdateLock:
+    """Empêche deux update.py de tourner en même temps sur le même dossier (le Mac et Harbour).
+    Un simple fichier créé en exclusif : flock n'est pas fiable à travers SMB et NFS. Un verrou
+    de plus de LOCK_STALE_HOURS heures est considéré comme abandonné (machine éteinte en route)."""
+
+    def __init__(self, data: Path):
+        self.path = data / LOCK_NAME
+        self.held = False
+
+    def __enter__(self):
+        import socket
+        import time
+        try:
+            if time.time() - self.path.stat().st_mtime > LOCK_STALE_HOURS * 3600:
+                print(f"Verrou abandonné supprimé : {self.path.read_text().strip()}")
+                self.path.unlink()
+        except FileNotFoundError:
+            pass
+        try:
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o664)
+        except FileExistsError:
+            raise SystemExit(f"Une mise à jour tourne déjà : {self.path.read_text().strip()}\n"
+                             f"Si ce n'est plus le cas, supprime {self.path}")
+        with os.fdopen(fd, "w") as f:
+            f.write(f"{socket.gethostname()} pid {os.getpid()} depuis {time.strftime('%Y-%m-%d %H:%M')}\n")
+        self.held = True
+        return self
+
+    def __exit__(self, *exc):
+        if self.held:
+            self.path.unlink(missing_ok=True)
 
 
 def load_config() -> list:
@@ -178,7 +239,7 @@ def sync_source(source: dict, args, cache: dict, indent: str = "  ", skip: Optio
 
     changed = sync_folder(episodes, out_dir, cover)
     if source.get("intro"):
-        changed += trim_folder(out_dir, ROOT / source["intro"], indent)
+        changed += trim_folder(out_dir, CONFIG_DIR / source["intro"], indent)
     elif source.get("ads", ads) == "witness" and ad_ctx is not None:
         trimmed, unresolved = trim_by_witnesses(
             out_dir, lambda: ad_ctx["witnesses"].get(source, cache, ad_ctx["avoid"]), indent)
@@ -245,7 +306,7 @@ def set_intro(entries: list, names: list, seconds: float, ref_mp3: Optional[Path
             raise SystemExit(f"Aucun MP3 dans {source_dir(src, data)} : lance d'abord update.py.")
         ref_mp3 = mp3s[0]
     ref = Path(INTROS) / f"{safe_folder_name(src['title'])}.wav"
-    save_reference(ref_mp3, seconds, ROOT / ref)
+    save_reference(ref_mp3, seconds, CONFIG_DIR / ref)
     src["intro"] = str(ref)
     save_config(entries)
     print(f"Générique de « {src['title']} » pris dans {ref_mp3.name} à {seconds:g} s → {ref}")
@@ -367,6 +428,15 @@ def main() -> None:
     if args.install and not args.install.is_dir():
         raise SystemExit(f"Carte SD introuvable : {args.install}")
 
+    use_data(args.data)
+    if args.dry_run:  # ne modifie rien, pas besoin de verrou
+        run(args)
+        return
+    with UpdateLock(args.data):
+        run(args)
+
+
+def run(args) -> None:
     entries = load_config()
     if args.add is not None:
         entry = add_podcast(args.add, entries)

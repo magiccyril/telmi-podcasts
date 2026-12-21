@@ -1,4 +1,6 @@
-# Générateur de packs Telmi
+# telmi-podcasts — générateur de packs Telmi
+
+Outil personnel, sans lien avec le projet [Telmi](https://telmi.fr) lui-même : il fabrique des packs d'histoires pour une boîte Telmi à partir de podcasts.
 
 Deux scripts pour créer des packs d'histoires pour ta boîte Telmi à partir de podcasts Radio France.
 
@@ -7,8 +9,8 @@ Deux scripts pour créer des packs d'histoires pour ta boîte Telmi à partir de
 ### 1. Cloner le dépôt
 
 ```bash
-git clone https://github.com/ton-compte/telmi.git
-cd telmi
+git clone https://github.com/magiccyril/telmi-podcasts.git
+cd telmi-podcasts
 ```
 
 ### 2. Dépendances système
@@ -122,7 +124,15 @@ python3 update.py --install /Volumes/SD  # et copier les packs nouveaux ou modif
 
 À la fin, le script liste les ZIP à réimporter dans Telmi Sync. Chaque pack garde le même `uuid` d'une génération à l'autre, et sa `version` augmente de 1 à chaque génération.
 
-**Où sont les fichiers :** les MP3 et les packs sont sur le NAS, dans `/Volumes/Media/stories/telmi`. Monte d'abord le partage : Finder → ⌘K → `smb://192.168.81.12/Media`. Sinon le script s'arrête. Pour travailler ailleurs : `--data <dossier>`, ou la variable `TELMI_DATA`.
+**Où sont les fichiers :** les MP3, les packs, mais aussi `podcasts.json` et `intros/` sont sur le NAS, dans `/Volumes/Media/stories/telmi`. Monte d'abord le partage : Finder → ⌘K → `smb://192.168.81.12/Media`. Sinon le script s'arrête. Pour travailler ailleurs : `--data <dossier>`, ou la variable `TELMI_DATA`. Au premier lancement sur un dossier sans `podcasts.json`, celui du dépôt y est copié avec `intros/`. Ensuite, c'est la copie du NAS qui fait foi.
+
+**Chaque nuit sur Harbour :** le conteneur `telmi-podcasts` (stack `host-harbour/telmi-podcasts` du dépôt homelab, voir `docker-compose.yml`) lance `update.py` à 5 h, avec un journal par nuit dans `logs/`. Pour lancer une mise à jour tout de suite, ou `--add`, `--intro`, `--cut` sans le Mac :
+
+```bash
+ssh harbour docker exec -it telmi-podcasts python3 update.py --add
+```
+
+Un verrou (`.update.lock` dans le dossier de données) empêche le Mac et Harbour de tourner en même temps. Il ne reste au Mac que la copie sur les cartes SD (`--install`).
 
 ### Ajouter un podcast
 

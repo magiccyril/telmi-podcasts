@@ -1,4 +1,6 @@
-# Telmi Pack Generator
+# telmi-podcasts — générateur de packs Telmi
+
+Outil personnel, distinct du projet Telmi (telmi.fr, Telmi OS, Telmi Sync), dont il produit le format de packs. Renommé `telmi` → `telmi-podcasts` le 2026-12-21 pour éviter la confusion.
 
 ## Contexte projet
 
@@ -11,6 +13,17 @@ Depuis le 2026-10-15, la routine est `python3 update.py`. Le script lit `podcast
 ### Données (MP3, ZIP, `_pack/`) — sur le NAS, pas dans le dépôt
 
 Depuis le 2026-10-16, les données vivent dans le dataset TrueNAS `tank/media/stories` (sous-dossier `telmi/`, ~15 Go). Le Mac y accède par le partage SMB `Media` : `/Volumes/Media/stories/telmi`, qui est le défaut de `--data`. La variable `TELMI_DATA` permet de changer ce défaut. Le dépôt ne garde que le code, `podcasts.json`, `intros/` et `piper_models/`.
+
+**`podcasts.json` et `intros/` y vivent aussi depuis le 2026-12-21** (`use_data`), pour que le Mac et Harbour partagent la même configuration. Les chemins `"intro"` du JSON sont relatifs à ce dossier. Au premier lancement sur un dossier sans `podcasts.json`, celui du dépôt est copié, avec les `intros/*.wav` absents. Les copies du dépôt sont à supprimer une fois la migration faite sur le NAS. `.update.lock`, créé en exclusif (pas de `flock`, peu fiable à travers SMB et NFS), empêche deux `update.py` simultanés. Un verrou de plus de 12 h est considéré comme abandonné. `--dry-run` ne le prend pas.
+
+### Harbour — Dockerfile, docker-compose.yml, nightly.sh
+
+Le dépôt est monté en sous-module dans homelab (`host-harbour/telmi-podcasts`). `nightly.sh` lance `update.py` chaque jour à `TELMI_HOUR` (5 h, après les snapshots et le scrub du NAS) et écrit `logs/update-AAAA-MM-JJ.log` dans le dossier de données (90 jours gardés). Tout ce qui est propre au Mac est réglable par variable d'environnement, avec le Mac comme défaut :
+
+- `TELMI_PIPER` : binaire `piper`. Sinon celui de `~/Library/Python/3.9/bin`, sinon celui du `PATH` ;
+- `TELMI_MODELS` : dossier du modèle Béatrice (`.onnx` + `.onnx.json`). Dans le conteneur, `/data/piper_models` sur le NAS ;
+- `TELMI_FONT` : police du cartouche. Helvetica n'existe que sur macOS, d'où Liberation Sans Bold dans le conteneur ;
+- `TELMI_TTS_CACHE` : cache des voix. Dans le conteneur, `/data/.cache/tts`. La clé ne dépend que du nom du modèle et du texte, donc le cache du Mac s'y recopie tel quel.
 
 Si le dossier n'existe pas, `update.py` **s'arrête** au lieu de le créer. Partage non monté = `/Volumes/Media` absent : créer le dossier ferait écrire les MP3 sur le disque local sans qu'on le voie. Pour monter le partage : Finder → ⌘K → `smb://192.168.81.12/Media`.
 
@@ -274,9 +287,10 @@ STATIONS = {"1": "France Inter", "2": "France Info", "4": "France Musique",
 ## Fichiers du projet
 
 ```
-telmi/
+telmi-podcasts/
 ├── update.py                 # Met à jour tous les packs de podcasts.json (point d'entrée habituel)
-├── podcasts.json             # Packs suivis : source, filtre, uuid fixe, version
+├── podcasts.json             # Ancien emplacement : la configuration vit sur le NAS (à supprimer après migration)
+├── Dockerfile, docker-compose.yml, nightly.sh, requirements.txt  # mise à jour nocturne sur Harbour
 ├── generate_pack.py          # Génère un pack Telmi depuis un dossier MP3 (build_pack)
 ├── download_podcast.py       # Télécharge les épisodes (Radio France ou RSS), filtre par titre
 ├── intro.py                  # Coupe les pubs avant le générique (détection audio)

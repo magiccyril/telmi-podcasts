@@ -1,0 +1,5 @@
+# Versions testées sur le Mac (voir CLAUDE.md)
+mutagen==1.47.0
+Pillow==11.3.0
+numpy==2.0.2
+piper-tts==1.4.2

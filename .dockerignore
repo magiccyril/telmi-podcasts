@@ -1,0 +1,8 @@
+.git
+piper_models
+intros
+podcasts.json
+*.zip
+*_pack/
+.DS_Store
+__pycache__

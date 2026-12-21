@@ -20,19 +20,28 @@ from typing import Optional
 from mutagen.id3 import ID3
 from PIL import Image, ImageDraw, ImageFont
 
-PIPER_BIN = Path.home() / "Library/Python/3.9/bin/piper"
-BEATRICE_MODEL = Path(__file__).parent / "piper_models/fr_FR-beatrice.onnx"
+# Chemins propres à la machine : les valeurs par défaut sont celles du Mac, les variables
+# d'environnement TELMI_* servent ailleurs (conteneur Docker sur Harbour, voir Dockerfile).
+_MAC_PIPER = Path.home() / "Library/Python/3.9/bin/piper"
+PIPER_BIN = Path(os.environ.get("TELMI_PIPER")
+                 or (str(_MAC_PIPER) if _MAC_PIPER.exists() else shutil.which("piper") or _MAC_PIPER))
+# Le modèle .onnx n'est pas versionné (il vient de Telmi Sync) : son .onnx.json doit être à côté
+MODELS_DIR = Path(os.environ.get("TELMI_MODELS", Path(__file__).parent / "piper_models"))
+BEATRICE_MODEL = MODELS_DIR / "fr_FR-beatrice.onnx"
 IMAGE_SIZE = (640, 480)
 CARTOUCHE_RATIO = 0.17
-FONT_PATH = "/System/Library/Fonts/Helvetica.ttc"
-FONT_BOLD_INDEX = 1
+# Helvetica n'existe que sur macOS. Ailleurs, TELMI_FONT désigne une police grasse
+# (Liberation Sans Bold dans le conteneur : mêmes proportions qu'Helvetica).
+FONT_PATH = os.environ.get("TELMI_FONT", "/System/Library/Fonts/Helvetica.ttc")
+FONT_BOLD_INDEX = 1 if FONT_PATH.endswith(".ttc") else 0  # Helvetica.ttc : le gras est en 1
 
 
 # --- TTS ---
 
 # Cache des audios TTS : un même texte lu par la même voix donne toujours le même MP3. Sans lui,
 # régénérer un gros pack (Wild, Les Odyssées) refait des centaines de synthèses identiques.
-TTS_CACHE = Path.home() / "Library/Caches/telmi-tts"
+# La clé ne dépend que du nom du modèle et du texte : le cache du Mac sert tel quel ailleurs.
+TTS_CACHE = Path(os.environ.get("TELMI_TTS_CACHE", Path.home() / "Library/Caches/telmi-tts"))
 
 
 def tts(text: str, output_mp3: Path) -> None:
