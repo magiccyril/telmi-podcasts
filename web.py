@@ -10,11 +10,13 @@ la fait devant (vhost telmi.* de swag). Aucun MP3 ni pack n'est jamais supprimé
 """
 
 import argparse
+import hashlib
 import html
 import io
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -28,9 +30,10 @@ from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
-from urllib.parse import parse_qs, quote, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 from mutagen.id3 import ID3
+from mutagen.mp3 import MP3
 from PIL import Image
 
 import update
@@ -39,12 +42,15 @@ from download_podcast import (
     safe_folder_name, search_shows,
 )
 from generate_pack import extract_date, extract_title, pack_slug
+from intro import SUITE_SECONDS, cut_manually, mark_no_ad, ref_id, save_reference, suite_path
 
 DATA = update.DEFAULT_DATA
 REMOVED = "podcasts.retires.json"   # packs retirés, avec leur uuid : on peut les remettre
 LOG_NAME = re.compile(r"^update-(\d{4}-\d{2}-\d{2})(?:-([\w-]+))?\.log$")
+ORIGINALS = ".originaux"             # épisodes d'avant leur coupe, pour pouvoir l'annuler
 ALERT_DAYS = 7
-STYLE = (Path(__file__).parent / "web.css")
+STATIC = {"/style.css": ("web.css", "text/css; charset=utf-8"),
+          "/cut.js": ("cut.js", "text/javascript; charset=utf-8")}
 
 CONFIG_LOCK = threading.Lock()   # lecture-modification-écriture de podcasts.json
 RUN_LOCK = threading.Lock()
@@ -92,7 +98,8 @@ _tags: dict = {}
 def mp3_info(path: Path) -> dict:
     """Titre, date et état de la pub d'un MP3, gardés en mémoire tant que le fichier ne change pas."""
     st = path.stat()
-    key = (st.st_mtime_ns, st.st_size)
+    # ctime aussi : poser une marque garde la date de modification, et souvent la taille
+    key = (st.st_mtime_ns, st.st_ctime_ns, st.st_size)
     hit = _tags.get(path)
     if hit and hit[0] == key:
         return hit[1]
@@ -102,9 +109,40 @@ def mp3_info(path: Path) -> dict:
     except Exception:
         mark = ""
     info = {"title": extract_title(path) or path.stem, "date": extract_date(path),
-            "ad_missed": "introuvable" in mark or "non mesurée" in mark}
+            "ad_missed": "introuvable" in mark or "non mesurée" in mark, "mark": mark}
     _tags[path] = (key, info)
     return info
+
+
+def episode_key(path: Path) -> str:
+    """Identifiant d'un épisode dans son dossier, stable quand les fichiers sont renumérotés."""
+    return hashlib.sha1(match_key(path.stem).encode()).hexdigest()[:12]
+
+
+def episode_url(uid: str, index: int, path: Path) -> str:
+    return f"{uid}/{index}/{episode_key(path)}"
+
+
+def find_episode(uid: str, index: str, key: str):
+    """(pack, chemin du MP3) d'une adresse uid/section/épisode, ou None."""
+    entry = next((x for x in entries() if x.get("uuid") == uid), None)
+    if not entry or not index.isdigit() or int(index) >= len(sources(entry)):
+        return None
+    path = next((f for f in mp3s(sources(entry)[int(index)]) if episode_key(f) == key), None)
+    return (entry, path) if path else None
+
+
+def original_of(path: Path) -> Path:
+    return DATA / ORIGINALS / path.parent.name / f"{episode_key(path)}.mp3"
+
+
+def pending(entry: dict) -> int:
+    """Nombre d'épisodes retouchés, dont le pack ne contient pas encore la nouvelle version."""
+    zip_path = DATA / f"{pack_slug(entry['title'])}.zip"
+    if not zip_path.is_file():
+        return 0
+    folders = [update.source_dir(s, DATA) for s in sources(entry)]
+    return len(update.retouched([f for f in folders if f.is_dir()], zip_path))
 
 
 def lock_text() -> str:
@@ -206,10 +244,11 @@ def alerts(all_runs: list, packs: list) -> list:
             if not entry or key in seen:
                 continue
             seen.add(key)
-            for src in sources(entry):
+            for n_src, src in enumerate(sources(entry)):
                 hit = next((f for f in mp3s(src) if match_key(f.stem) == key[1]), None)
                 if hit and mp3_info(hit)["ad_missed"]:
-                    out.append(("Pub non coupée", f"{mp3_info(hit)['title']} ({pack})", f"/pack/{entry['uuid']}"))
+                    out.append(("Pub non coupée", f"{mp3_info(hit)['title']} ({pack})",
+                                f"/episode/{episode_url(entry['uuid'], n_src, hit)}"))
                     break
         for pack, section, n in run["unsorted"]:
             entry = by_title.get(pack)
@@ -288,6 +327,95 @@ def move_entry(uid: str, restore: bool) -> dict:
     return entry
 
 
+def edit_episode(path: Path, action: str, start: float = 0) -> None:
+    """Coupe la pub d'un épisode, annule la coupe, ou note qu'il n'y a pas de pub. Sous le verrou
+    d'update.py, qui pourrait sinon renommer le fichier au même moment."""
+    original = original_of(path)
+    try:
+        with update.UpdateLock(DATA):
+            if not path.is_file():
+                raise Refused("Cet épisode vient d'être renommé. Recharge la page du pack.")
+            if action == "cut":
+                length = MP3(path).info.length
+                if not 0.5 <= start <= length - 10:   # faux aussi pour nan
+                    raise Refused("Le début doit être entre 0,5 s et 10 s avant la fin de l'épisode.")
+                if not original.exists():
+                    original.parent.mkdir(parents=True, exist_ok=True)
+                    copy_whole(path, original)
+                cut_manually(path, start)
+            elif action == "undo":
+                if not original.is_file():
+                    raise Refused("L'épisode d'origine n'a pas été gardé.")
+                copy_whole(original, path)   # nouvelle date : le pack sera régénéré
+                original.unlink()
+            else:
+                mark_no_ad(path)
+    except SystemExit:
+        raise Refused("Une mise à jour est en cours. Réessaie quand elle sera finie.")
+    finally:
+        _tags.pop(path, None)
+
+
+def add_intro(uid: str, index: int, path: Path, start: float, everywhere: bool) -> None:
+    """Enregistre le générique repéré dans un épisode, pour sa section ou toutes celles du pack."""
+    length = MP3(path).info.length
+    if not 0 <= start <= length - SUITE_SECONDS:
+        raise Refused(f"Le générique doit commencer au moins {SUITE_SECONDS} s avant la fin de l'épisode.")
+    try:
+        with update.UpdateLock(DATA), CONFIG_LOCK:
+            current = entries()
+            entry = next((x for x in current if x.get("uuid") == uid), None)
+            if not entry or not path.is_file():
+                raise Refused("Cet épisode n'existe plus. Recharge la page du pack.")
+            source = sources(entry)[index]
+            targets = [s for s in sources(entry) if update.source_key(s) == update.source_key(source)] if everywhere else [source]
+            ref = update.new_ref_name(entry["title"] if everywhere else source["title"])
+            save_reference(path, start, DATA / ref)
+            for s in targets:
+                update.add_intro_ref(s, ref)
+            write_json(update.CONFIG, current)
+    except SystemExit:
+        raise Refused("Une mise à jour est en cours. Réessaie quand elle sera finie.")
+
+
+def remove_intro(uid: str, ref: str) -> None:
+    """Ne cherche plus ce générique dans les prochains épisodes. Le fichier est gardé."""
+    try:
+        with update.UpdateLock(DATA), CONFIG_LOCK:
+            current = entries()
+            entry = next((x for x in current if x.get("uuid") == uid), None)
+            hits = [s for s in sources(entry) if ref in update.intro_refs(s)] if entry else []
+            if not hits:
+                raise Refused("Ce générique n'existe pas.")
+            for s in hits:
+                left = [r for r in update.intro_refs(s) if r != ref]
+                if left:
+                    s["intro"] = left[0] if len(left) == 1 else left
+                else:
+                    del s["intro"]
+            write_json(update.CONFIG, current)
+    except SystemExit:
+        raise Refused("Une mise à jour est en cours. Réessaie quand elle sera finie.")
+
+
+def intro_file(name: str) -> Optional[Path]:
+    """Le son d'un générique déclaré : sa suite si on l'a (plus longue), sinon l'extrait."""
+    for entry in entries():
+        for s in sources(entry):
+            for ref in update.intro_refs(s):
+                path = DATA / ref
+                if path.name == name and path.is_file():
+                    return suite_path(path) if suite_path(path).is_file() else path
+    return None
+
+
+def copy_whole(src: Path, dest: Path) -> None:
+    """Copie sans jamais laisser un `dest` incomplet (le nom temporaire n'est pas en .mp3)."""
+    tmp = dest.with_name(f".{dest.name}.tmp")
+    shutil.copyfile(src, tmp)
+    os.replace(tmp, dest)
+
+
 def start_update(title: str = "") -> None:
     """Lance update.py en arrière-plan, avec son journal à côté de ceux de la nuit."""
     global RUN
@@ -348,6 +476,7 @@ def plural(n: int, word: str) -> str:
 def layout(title: str, body: str, tab: str = "", refresh: bool = False) -> bytes:
     nav = "".join(f'<a href="{href}"{" aria-current=page" if tab == key else ""}>{label}</a>'
                   for key, href, label in (("packs", "/", "Packs"), ("journal", "/journal", "Mises à jour"),
+                                           ("generiques", "/generiques", "Génériques"),
                                            ("ajouter", "/ajouter", "Ajouter")))
     return f"""<!DOCTYPE html>
 <html lang="fr"><head><meta charset="utf-8">
@@ -431,12 +560,14 @@ def page_pack(uid: str) -> Optional[bytes]:
         return None
     blocks, total = [], 0
     with ThreadPoolExecutor(12) as pool:
-        for src in sources(entry):
-            infos = list(pool.map(mp3_info, mp3s(src)))
+        for n_src, src in enumerate(sources(entry)):
+            files = mp3s(src)
+            infos = list(pool.map(mp3_info, files))
             total += len(infos)
             rows = "".join(
-                f'<li><span>{e(i["title"])}{" <span class=tag>Pub non coupée</span>" if i["ad_missed"] else ""}</span>'
-                f'<time>{e(short_date(i["date"]))}</time></li>' for i in infos)
+                f'<li><span><a href="/episode/{episode_url(uid, n_src, f)}">{e(i["title"])}</a>'
+                f'{" <span class=tag>Pub non coupée</span>" if i["ad_missed"] else ""}</span>'
+                f'<time>{e(short_date(i["date"]))}</time></li>' for f, i in zip(files, infos))
             filt = ""
             if src.get("others"):
                 filt = "<p>Reçoit les épisodes qu'aucune autre section ne prend.</p>"
@@ -454,13 +585,73 @@ def page_pack(uid: str) -> Optional[bytes]:
     origin = sorted({"Radio France" if "radiofrance" in s else urlsplit(s.get("rss", "")).hostname or "RSS"
                      for s in sources(entry)})
     busy = lock_text()
+    n_edit = pending(entry)
+    note = (f'<p class="notice">{plural(n_edit, "épisode")} modifié{"s" * (n_edit > 1)} depuis la dernière génération. '
+            f'Le pack sera refait à la prochaine mise à jour, ou tout de suite avec « Mettre à jour ce pack ».</p>'
+            if n_edit and not busy else "")
     actions = "" if busy else (
         button("/lancer", "Mettre à jour ce pack", {"uuid": uid}, "primary")
         + f'<a class="button" href="/retirer/{uid}">Retirer</a>')
     body = (f'<section class="pack-head"><img src="/cover/{uid}" alt=""><div><h1>{e(entry["title"])}</h1>'
             f'<p>{plural(total, "épisode")}, version {entry.get("version", 0)}, source : {e(", ".join(origin))}</p>'
-            f'<div class="actions">{actions}</div></div></section><section>{"".join(blocks)}</section>')
+            f'<div class="actions">{actions}</div></div></section>{note}<section>{"".join(blocks)}</section>')
     return layout(entry["title"], body, "packs")
+
+
+def page_episode(uid: str, index: str, key: str) -> Optional[bytes]:
+    found = find_episode(uid, index, key)
+    if not found:
+        return None
+    entry, path = found
+    info, base = mp3_info(path), f"{uid}/{index}/{key}"
+    length = MP3(path).info.length
+    mark, note = info["mark"], ""
+    if info["ad_missed"]:
+        note = '<p><span class="tag">Pub non coupée</span> Le générique n\'a pas été reconnu dans cet épisode.</p>'
+    elif mark.startswith("manuel 0 "):
+        note = "<p>Vérifié : pas de pub au début.</p>"
+    elif mark.startswith("manuel "):
+        note = "<p>Pub coupée à la main.</p>"
+    elif "générique entamé" in mark:
+        note = "<p>Pas de pub : l'épisode commence en plein générique.</p>"
+    src = sources(entry)[int(index)]
+    # Par défaut, comme les autres génériques du pack : partagé entre sections, ou non
+    shared = len(sources(entry)) > 1 and any(s.get("intro") for s in sources(entry))
+    scope = (f'<label class="check"><input type="checkbox" name="everywhere" value="1"{" checked" if shared else ""}> '
+             f'Pour toutes les sections du pack, pas seulement « {e(src["title"])} »</label>' if len(sources(entry)) > 1 else "")
+    left = [(i, f) for i, s in enumerate(sources(entry)) for f in mp3s(s) if f != path and mp3_info(f)["ad_missed"]]
+    if left and not info["ad_missed"]:
+        note += f'<p><a href="/episode/{episode_url(uid, *left[0])}">Épisode suivant à couper : {e(mp3_info(left[0][1])["title"])}</a></p>'
+    undo = ""
+    if original_of(path).is_file():
+        undo = button(f"/annuler/{base}", "Annuler la coupe")
+    no_ad = button(f"/sans-pub/{base}", "Il n'y a pas de pub") if info["ad_missed"] else ""
+    # L'adresse du son change avec le fichier : le navigateur ne rejoue pas l'ancienne version
+    version = path.stat().st_mtime_ns
+    if lock_text():
+        tools = '<p class="notice">Une mise à jour est en cours : la coupe sera possible quand elle sera finie.</p>'
+    else:
+        tools = f"""<h2>Couper la pub du début</h2>
+<p>Écoute, et mets sur pause dès que l'histoire ou son générique commence. Tout ce qui précède sera coupé. Tu pourras annuler.</p>
+<div class="actions" hidden data-js><button type="button" data-jump="-5">Reculer de 5 s</button>
+<button type="button" data-jump="-1">Reculer de 1 s</button><button type="button" data-jump="10">Avancer de 10 s</button>
+<button type="button" id="here">L'histoire commence ici</button></div>
+<form method="post" action="/couper/{base}" class="stack">
+<label for="start">Début de l'histoire, en secondes <span id="start-text" aria-live="polite"></span></label>
+<div class="line"><button type="button" data-nudge="-0.5" hidden data-js>− 0,5 s</button>
+<input id="start" name="start" type="number" min="0.5" max="{length - 10:.1f}" step="0.1" required inputmode="decimal">
+<button type="button" data-nudge="0.5" hidden data-js>+ 0,5 s</button></div>
+<div class="actions"><button type="button" id="listen" hidden data-js>Écouter le résultat</button>
+<button class="primary" id="cut-button">Couper la pub</button></div>
+<details><summary>C'est un générique qui revient dans d'autres épisodes ?</summary>
+<p>Enregistre-le : la pub qui le précède sera coupée automatiquement dans les épisodes non reconnus et dans les prochains. Le début saisi au-dessus doit être celui du générique, pas de l'histoire.</p>
+{scope}<div class="actions"><button formaction="/generique/{base}">Enregistrer ce générique</button></div></details></form>"""
+    extra = f'<div class="actions">{no_ad}{undo}</div>' if (no_ad or undo) and not lock_text() else ""
+    script = "" if lock_text() else '<script src="/cut.js" defer></script>'
+    body = f"""<section class="narrow"><p><a href="/pack/{uid}">{e(entry["title"])}</a></p>
+<h1>{e(info["title"])}</h1>{note}<audio controls preload="metadata" src="/audio/{base}?v={version}"></audio>
+{tools}{extra}</section>{script}"""
+    return layout(info["title"], body, "packs")
 
 
 def page_remove(uid: str) -> Optional[bytes]:
@@ -499,6 +690,44 @@ def page_run(name: str) -> Optional[bytes]:
     parts.append(f"<details><summary>Journal complet</summary><pre>{e(text)}</pre></details>")
     return layout("Mise à jour", f"<section>{''.join(parts)}</section>", "journal",
                   refresh=run["state"] == "en cours")
+
+
+def intro_name(path: Path) -> str:
+    m = re.match(r"^(.*) (\d{4}-\d{2}-\d{2} \d{6})$", path.stem)
+    return f"{m[1]}, ajouté {day(datetime.strptime(m[2], '%Y-%m-%d %H%M%S'))}" if m else path.stem
+
+
+def page_intros() -> bytes:
+    blocks = []
+    with ThreadPoolExecutor(12) as pool:
+        for entry in entries():
+            srcs = [s for s in sources(entry) if s.get("intro")]
+            if not srcs:
+                continue
+            files = [f for s in srcs for f in mp3s(s)]
+            marks = [i["mark"] for i in pool.map(mp3_info, files)]
+            missed = sum("introuvable" in m for m in marks)
+            rows = ""
+            for ref in dict.fromkeys(r for s in srcs for r in update.intro_refs(s)):
+                path = DATA / ref
+                if path.is_file():
+                    rid = ref_id(path)
+                    n = sum(m.startswith(rid) and "introuvable" not in m for m in marks)
+                    player = f'<audio controls preload="none" src="/extrait/{quote(path.name)}"></audio>'
+                    text = f"{plural(n, 'épisode')} reconnu{'s' * (n > 1)}"
+                else:
+                    player, text = "", "Fichier absent"
+                used = [s["title"] for s in srcs if ref in update.intro_refs(s)]
+                where = f", {'toutes les sections' if len(used) == len(sources(entry)) else e(', '.join(used))}" if entry.get("sections") else ""
+                rows += (f'<li class="intro"><div><strong>{e(intro_name(path))}</strong><p>{text}{where}</p>{player}</div>'
+                         f'<details><summary>Ne plus le chercher</summary><p>Les prochains épisodes ne seront plus coupés sur ce générique. Les épisodes déjà coupés ne changent pas.</p>'
+                         f'{button("/generique-retirer", "Confirmer", {"uuid": entry["uuid"], "ref": ref})}</details></li>')
+            warn = (f'<p><a href="/pack/{entry["uuid"]}">{plural(missed, "épisode")} non reconnu{"s" * (missed > 1)}</a></p>' if missed
+                    else "<p>Aucun épisode non reconnu.</p>")
+            blocks.append(f'<section><h2>{e(entry["title"])}</h2>{warn}<ul class="rows">{rows}</ul></section>')
+    return layout("Génériques", f"""<section><h1>Génériques</h1>
+<p>Dans ces packs, tout ce qui précède le générique est coupé quand un épisode arrive. Pour en ajouter un, ouvre un épisode depuis la page de son pack. Il servira dès la mise à jour suivante.</p></section>
+{"".join(blocks) or "<p>Aucun générique enregistré.</p>"}""", "generiques")
 
 
 def page_search(query: str) -> bytes:
@@ -564,11 +793,48 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", cache)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy",
-                         "default-src 'none'; img-src 'self'; style-src 'self'; form-action 'self'; "
+                         "default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; "
+                         "media-src 'self'; form-action 'self'; "
                          "base-uri 'none'; frame-ancestors 'none'")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
+
+    def send_audio(self, path: Path, ctype: str = "audio/mpeg"):
+        """Envoie un MP3, par morceaux si on le demande : sans ça, pas de déplacement dans le
+        lecteur, et Safari refuse de lire."""
+        size = path.stat().st_size
+        first, last, status = 0, size - 1, 200
+        asked = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", ""))
+        if asked and (asked[1] or asked[2]):
+            if asked[1]:
+                first = int(asked[1])
+                last = min(int(asked[2]), last) if asked[2] else last
+            else:
+                first = max(0, size - int(asked[2]))
+            if first > last:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            status = 206
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(last - first + 1))
+        self.send_header("Cache-Control", "private, max-age=3600")
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {first}-{last}/{size}")
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        with open(path, "rb") as f:
+            f.seek(first)
+            left = last - first + 1
+            while left > 0 and (chunk := f.read(min(left, 256 * 1024))):
+                self.wfile.write(chunk)
+                left -= len(chunk)
 
     def redirect(self, to: str):
         self.send_response(303)
@@ -581,7 +847,7 @@ class Handler(BaseHTTPRequestHandler):
             action()
         except Refused as err:
             self.reply(page_message("Ce n'est pas possible", str(err)), 400)
-        except BrokenPipeError:
+        except (BrokenPipeError, ConnectionResetError):   # lecture arrêtée par le navigateur
             pass
         except Exception:
             traceback.print_exc()
@@ -603,8 +869,9 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/sante":   # répond 503 si le partage NAS n'est plus là
             ok = update.CONFIG.is_file()
             return self.reply(b"ok" if ok else b"donnees inaccessibles", 200 if ok else 503, "text/plain")
-        if url.path == "/style.css":
-            return self.reply(STYLE.read_bytes(), ctype="text/css; charset=utf-8", cache="max-age=300")
+        if url.path in STATIC:
+            name, ctype = STATIC[url.path]
+            return self.reply((Path(__file__).parent / name).read_bytes(), ctype=ctype, cache="max-age=300")
         if not update.CONFIG.is_file():
             return self.reply(page_message("NAS inaccessible", "Le dossier des histoires n'est pas monté."), 503)
         if not parts:
@@ -615,6 +882,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(img, ctype="image/jpeg", cache="private, max-age=3600")
         elif parts[0] == "pack" and len(parts) == 2:
             page = page_pack(parts[1])
+        elif parts[0] == "episode" and len(parts) == 4:
+            page = page_episode(*parts[1:])
+        elif parts[0] == "audio" and len(parts) == 4:
+            if found := find_episode(*parts[1:]):
+                return self.send_audio(found[1])
+        elif parts == ["generiques"]:
+            page = page_intros()
+        elif parts[0] == "extrait" and len(parts) == 2:
+            if wav := intro_file(unquote(parts[1])):
+                return self.send_audio(wav, "audio/wav")
         elif parts[0] == "retirer" and len(parts) == 2:
             page = page_remove(parts[1])
         elif parts == ["journal"]:
@@ -668,6 +945,23 @@ class Handler(BaseHTTPRequestHandler):
             start_update(title)
             time.sleep(1)   # le temps que le verrou soit posé, pour que l'accueil le voie
             return self.redirect("/")
+        parts = [p for p in path.split("/") if p]
+        if len(parts) == 4 and parts[0] in ("couper", "annuler", "sans-pub", "generique"):
+            found = find_episode(*parts[1:])
+            if not found:
+                raise Refused("Cet épisode n'existe plus.")
+            try:
+                start = float(form.get("start", "0" if parts[0] != "generique" else "").replace(",", "."))
+            except ValueError:
+                raise Refused("Le début doit être un nombre de secondes.")
+            if parts[0] == "generique":
+                add_intro(parts[1], int(parts[2]), found[1], start, bool(form.get("everywhere")))
+                return self.redirect("/generiques")
+            edit_episode(found[1], {"couper": "cut", "annuler": "undo", "sans-pub": "none"}[parts[0]], start)
+            return self.redirect("/episode/" + "/".join(parts[1:]))
+        if path == "/generique-retirer":
+            remove_intro(form.get("uuid", ""), form.get("ref", ""))
+            return self.redirect("/generiques")
         if path == "/retirer":
             move_entry(form.get("uuid", ""), restore=False)
             return self.redirect("/")

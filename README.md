@@ -136,7 +136,7 @@ Un verrou (`.update.lock` dans le dossier de données) empêche le Mac et Harbou
 
 ### Backoffice
 
-`web.py` sert une page web sur Harbour (`https://telmi.18ruedivona.fr`, derrière Authelia) : packs et épisodes, résultat des mises à jour, pubs non coupées, ajout ou retrait d'un podcast, mise à jour à la demande. Retirer un podcast arrête son suivi sans effacer ses fichiers, et on peut le remettre. Pour l'essayer sur le Mac : `python3 web.py --data <dossier>`, puis <http://127.0.0.1:8080>.
+`web.py` sert une page web sur Harbour (`https://telmi.18ruedivona.fr`, derrière Authelia) : packs et épisodes, résultat des mises à jour, coupe des pubs non reconnues (à l'écoute, annulable), génériques, ajout ou retrait d'un podcast, mise à jour à la demande. Retirer un podcast arrête son suivi sans effacer ses fichiers, et on peut le remettre. Pour l'essayer sur le Mac : `python3 web.py --data <dossier>`, puis <http://127.0.0.1:8080>.
 
 ### Ajouter un podcast
 
@@ -156,7 +156,7 @@ python3 update.py --intro 32 nicolas                   # générique à 32 s dan
 python3 update.py --intro 32 nicolas --from <fichier.mp3>  # … ou dans un autre épisode
 ```
 
-Les 5 secondes de générique sont enregistrées dans `intros/` et déclarées dans `podcasts.json` (`"intro"`). Dans chaque épisode, déjà téléchargé ou futur, le générique est recherché dans les 3 premières minutes et tout ce qui précède est coupé. Si le générique n'est pas trouvé, l'épisode reste intact et le script le signale (⚠). Les pubs au milieu d'un épisode ne sont pas traitées.
+Les 5 secondes de générique sont enregistrées dans `intros/` et déclarées dans `podcasts.json` (`"intro"`). Dans chaque épisode, déjà téléchargé ou futur, le générique est recherché dans les 3 premières minutes et tout ce qui précède est coupé. Si le générique n'est pas trouvé, l'épisode reste intact et le script le signale (⚠). Un podcast peut avoir plusieurs génériques : relancer `--intro`, ou passer par le backoffice, en ajoute un. Un épisode qui commence en plein générique est reconnu comme sans pub. Les pubs au milieu d'un épisode ne sont pas traitées.
 
 ### Synchroniser une Miyoo (carte SD)
 

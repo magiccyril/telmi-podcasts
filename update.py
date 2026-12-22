@@ -22,8 +22,8 @@ Format d'une entrée de podcasts.json :
   folder      (optionnel) dossier des MP3, sinon dérivé du titre
   sections    (à la place de la source) liste de sous-packs, chacun avec title, la source et
               optionnellement include / exclude / folder : on choisit la section, puis l'épisode
-  intro       (optionnel, sur un pack ou une section) extrait du générique, posé par --intro :
-              tout ce qui le précède (les pubs) est coupé
+  intro       (optionnel, sur un pack ou une section) extrait du générique, ou liste d'extraits,
+              posé par --intro ou le backoffice : tout ce qui le précède (les pubs) est coupé
   uuid        identifiant fixe du pack : Telmi le reconnaît d'une génération à l'autre
   version     dernière version générée (0 = jamais générée), incrémentée à chaque génération
 """
@@ -38,6 +38,7 @@ import sys
 import tempfile
 import unicodedata
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -156,6 +157,24 @@ def source_key(source: dict) -> tuple:
     return ("rss", source["rss"]) if "rss" in source else ("radiofrance", source["radiofrance"])
 
 
+def intro_refs(source: dict) -> list:
+    """Les génériques d'une source : `intro` est un chemin, ou une liste si l'émission en a changé."""
+    value = source.get("intro") or []
+    return [value] if isinstance(value, str) else list(value)
+
+
+def add_intro_ref(source: dict, ref: str) -> None:
+    refs = intro_refs(source)
+    if ref not in refs:
+        refs.append(ref)
+    source["intro"] = refs[0] if len(refs) == 1 else refs
+
+
+def new_ref_name(title: str) -> str:
+    """Un nouveau fichier à chaque fois : les épisodes déjà reconnus gardent l'empreinte de l'ancien."""
+    return f"{INTROS}/{safe_folder_name(title)} {datetime.now():%Y-%m-%d %H%M%S}.wav"
+
+
 def taken_by_siblings(section: dict, sections: list, cache: dict) -> set:
     """Pour une section `"others": true` : les titres déjà retenus par les autres sections de la
     même source. La section « reste » prend tout le reste, y compris les nouveaux épisodes qu'aucun
@@ -167,6 +186,12 @@ def taken_by_siblings(section: dict, sections: list, cache: dict) -> set:
         _, _, episodes = fetch(sib, cache)
         taken |= {ep["title"] for ep in filter_episodes(episodes, sib.get("include"), sib.get("exclude"))}
     return taken
+
+
+def retouched(folders: list, zip_path: Path) -> list:
+    """Les MP3 modifiés après la génération du pack."""
+    built = zip_path.stat().st_mtime
+    return [f for d in folders for f in d.glob("*.mp3") if f.stat().st_mtime > built]
 
 
 class Witnesses:
@@ -243,7 +268,13 @@ def sync_source(source: dict, args, cache: dict, indent: str = "  ", skip: Optio
 
     changed = sync_folder(episodes, out_dir, cover)
     if source.get("intro"):
-        changed += trim_folder(out_dir, CONFIG_DIR / source["intro"], indent)
+        refs = [CONFIG_DIR / r for r in intro_refs(source)]
+        for ref in refs:
+            if not ref.is_file():
+                print(f"{indent}Erreur : générique absent, ignoré : {ref.name}")
+        refs = [ref for ref in refs if ref.is_file()]
+        if refs:
+            changed += trim_folder(out_dir, refs, indent)
     elif source.get("ads", ads) == "witness" and ad_ctx is not None:
         trimmed, unresolved = trim_by_witnesses(
             out_dir, lambda: ad_ctx["witnesses"].get(source, cache, ad_ctx["avoid"]), indent)
@@ -309,9 +340,9 @@ def set_intro(entries: list, names: list, seconds: float, ref_mp3: Optional[Path
         if not mp3s:
             raise SystemExit(f"Aucun MP3 dans {source_dir(src, data)} : lance d'abord update.py.")
         ref_mp3 = mp3s[0]
-    ref = Path(INTROS) / f"{safe_folder_name(src['title'])}.wav"
+    ref = new_ref_name(src["title"])
     save_reference(ref_mp3, seconds, CONFIG_DIR / ref)
-    src["intro"] = str(ref)
+    add_intro_ref(src, ref)
     save_config(entries)
     print(f"Générique de « {src['title']} » pris dans {ref_mp3.name} à {seconds:g} s → {ref}")
     return entry
@@ -414,7 +445,7 @@ def main() -> None:
                         help="avec --intro : épisode où le générique a été repéré")
     parser.add_argument("--cut", nargs=2, metavar=("SECONDE", "MP3"),
                         help="couper à la main tout ce qui précède SECONDE dans MP3 (pub non mesurée), "
-                             "puis régénérer le pack avec --force")
+                             "le pack est régénéré à la mise à jour suivante")
     parser.add_argument("--install", type=Path, metavar="CARTE_SD",
                         help="copier sur la carte SD de la Miyoo les packs absents ou plus récents")
     args = parser.parse_args()
@@ -425,7 +456,7 @@ def main() -> None:
             raise SystemExit(f"Fichier introuvable : {mp3}")
         cut_manually(mp3, float(args.cut[0]))
         print(f"Coupé avant {float(args.cut[0]):g} s : {mp3.name}\n"
-              f"Régénère ensuite le pack : python3 update.py --force \"<pack>\"")
+              f"Le pack sera régénéré à la prochaine mise à jour (python3 update.py)")
         return
 
     # Ne jamais créer le dossier : partage SMB non monté = /Volumes/Media absent, et on écrirait
@@ -515,6 +546,9 @@ def run(args) -> None:
 
         changed = sum(n for _, _, n in synced)
         zip_path = args.data / f"{pack_slug(title)}.zip"
+        # MP3 retouchés depuis la dernière génération (pub coupée à la main, ici ou au backoffice)
+        if zip_path.exists():
+            changed = changed or len(retouched([d for _, d, _ in synced], zip_path))
         if not changed and zip_path.exists() and entry["version"] and not args.force:
             print(f"  À jour.")
             continue
@@ -546,7 +580,7 @@ def run(args) -> None:
             for name in names:
                 print(f"  {pack} › {section} : {name}")
                 print(f"    python3 update.py --cut <seconde du début de l'histoire> \"{folder / name}\"")
-        print("  Puis : python3 update.py --force \"<pack>\"")
+        print("  Puis : python3 update.py \"<pack>\"")
     if to_sort:
         print("\n" + "=" * 40)
         print("Épisodes non classés (aucun mot-clé ne les prévoit), à ranger dans un thème si besoin :")

@@ -7,6 +7,7 @@ générique non.
 """
 
 import hashlib
+import os
 import subprocess
 from pathlib import Path
 from typing import Optional
@@ -18,6 +19,7 @@ SR = 8000
 HOP = 400            # trames de 50 ms
 SEARCH_SECONDS = 180  # on ne cherche le générique que dans les 3 premières minutes
 REF_SECONDS = 5
+SUITE_SECONDS = 20    # générique et ce qui suit, pour les épisodes qui commencent en plein milieu
 THRESHOLD = 0.8      # corrélation : ~1 sur le générique, ~0,5 ailleurs
 MARGIN = 0.3        # on coupe un peu avant le générique, pour ne pas en rogner le début
 TAG = "telmi_intro"  # TXXX posé sur chaque MP3 examiné, pour ne pas le refaire
@@ -46,28 +48,30 @@ def ref_id(ref: Path) -> str:
     return hashlib.sha1(ref.read_bytes()).hexdigest()[:8]
 
 
-def save_reference(mp3: Path, start: float, ref: Path) -> None:
-    """Enregistre REF_SECONDS du générique de `mp3`, à partir de `start`, en WAV dans `ref`."""
-    ref.parent.mkdir(parents=True, exist_ok=True)
+def suite_path(ref: Path) -> Path:
+    return ref.with_name(f"{ref.stem}.suite.wav")
+
+
+def _extract(mp3: Path, start: float, seconds: float, out: Path) -> None:
     subprocess.run(
-        ["ffmpeg", "-v", "quiet", "-y", "-ss", str(start), "-t", str(REF_SECONDS), "-i", str(mp3),
-         "-ac", "1", "-ar", str(SR), str(ref)],
+        ["ffmpeg", "-v", "quiet", "-y", "-ss", f"{start:.2f}", "-t", str(seconds), "-i", str(mp3),
+         "-ac", "1", "-ar", str(SR), str(out)],
         check=True,
     )
 
 
-def find_intro(mp3: Path, ref: Path) -> Optional[float]:
-    """Position (en secondes) du générique dans les premières minutes de `mp3`, ou None."""
-    score, pos = best_match(mp3, ref)
-    return pos if score >= THRESHOLD else None
+def save_reference(mp3: Path, start: float, ref: Path) -> None:
+    """Enregistre dans `ref` REF_SECONDS du générique de `mp3`, à partir de `start`, et à côté
+    sa suite (SUITE_SECONDS), qui sert à reconnaître un épisode commençant en plein générique."""
+    ref.parent.mkdir(parents=True, exist_ok=True)
+    _extract(mp3, start, REF_SECONDS, ref)
+    _extract(mp3, start, SUITE_SECONDS, suite_path(ref))
 
 
-def best_match(mp3: Path, ref: Path) -> tuple:
-    """(score de corrélation, position en secondes) du passage le plus proche du générique."""
-    ref_feat = _features(_decode(ref, duration=REF_SECONDS))
+def _best_match(samples: np.ndarray, ref_feat: np.ndarray) -> tuple:
+    """(score de corrélation, position en secondes) du passage le plus proche de `ref_feat`."""
     L = len(ref_feat)
     a = (ref_feat - ref_feat.mean()) / (ref_feat.std() + 1e-9)
-    samples = _decode(mp3)
     best_score, best_pos = -1.0, 0.0
     # Décalé d'une demi-trame, le même passage ne score plus que ~0,75 : on essaie plusieurs
     # calages de la grille de trames, tous les 10 ms.
@@ -87,19 +91,83 @@ def best_match(mp3: Path, ref: Path) -> tuple:
     return best_score, best_pos
 
 
-def _checked(mp3: Path, rid: str) -> bool:
-    try:
-        tags = ID3(mp3)
-    except Exception:
-        return False
-    frame = tags.get(f"TXXX:{TAG}")
-    return frame is not None and str(frame.text[0]).startswith(rid)
+def best_match(mp3: Path, ref: Path) -> tuple:
+    """(score, position) du générique `ref` dans les premières minutes de `mp3`."""
+    return _best_match(_decode(mp3), _features(_decode(ref, duration=REF_SECONDS)))
+
+
+class Intros:
+    """Les génériques connus d'une source : il peut y en avoir plusieurs, car une émission en
+    change au fil des saisons."""
+
+    def __init__(self, refs: list):
+        self.paths = refs
+        self.refs = None   # chargés au premier épisode à examiner (le plus souvent, aucun)
+        digest = hashlib.sha1()
+        for ref in refs:
+            digest.update(ref.read_bytes())
+            if suite_path(ref).is_file():
+                digest.update(suite_path(ref).read_bytes())
+        # Un épisode « introuvable » est réexaminé quand cette empreinte change
+        self.signature = digest.hexdigest()[:8]
+
+    def _load(self) -> list:
+        """[(empreinte, début du générique, [(seconde, morceau de sa suite)])]"""
+        out = []
+        for ref in self.paths:
+            slices = []
+            if suite_path(ref).is_file():
+                suite = _decode(suite_path(ref), duration=SUITE_SECONDS)
+                last = int(len(suite) / SR - REF_SECONDS)
+                slices = [(s, _features(suite[s * SR:(s + REF_SECONDS) * SR])) for s in range(1, last + 1)]
+            out.append((ref_id(ref), _features(_decode(ref, duration=REF_SECONDS)), slices))
+        return out
+
+    def locate(self, mp3: Path) -> Optional[tuple]:
+        """(empreinte du générique, position), ou None. Position négative : l'épisode commence en
+        plein générique, donc sans pub."""
+        if self.refs is None:
+            self.refs = self._load()
+        samples = _decode(mp3)
+        score, pos, rid = max((*_best_match(samples, start), rid) for rid, start, _ in self.refs)
+        if score >= THRESHOLD:
+            return rid, pos
+        head = samples[:SUITE_SECONDS * SR]
+        hits = []
+        for rid, _, slices in self.refs:
+            for s, feat in slices:
+                score, pos = _best_match(head, feat)
+                # À sa place : le générique aurait commencé avant l'épisode
+                if score >= THRESHOLD and pos < s:
+                    hits.append((score, rid, pos - s))
+        if hits:
+            _, rid, start = max(hits)
+            return rid, start
+        return None
+
+    def checked(self, mp3: Path) -> bool:
+        """Déjà tranché ? Un épisode reconnu, ou réglé à la main, l'est pour toujours : ajouter
+        un générique ne fait réexaminer que les épisodes « introuvables » et les nouveaux."""
+        try:
+            frame = ID3(mp3).get(f"TXXX:{TAG}")
+        except Exception:
+            return False
+        if frame is None:
+            return False
+        mark = str(frame.text[0])
+        return "introuvable" not in mark or mark.startswith(self.signature)
 
 
 def _mark(mp3: Path, value: str) -> None:
+    before = mp3.stat()
     tags = ID3(mp3)
     tags.add(TXXX(encoding=3, desc=TAG, text=[value]))
     tags.save(mp3)
+    # Le son n'a pas changé : garder la date, sinon update.py régénérerait le pack (retouched)
+    try:
+        os.utime(mp3, ns=(before.st_atime_ns, before.st_mtime_ns))
+    except PermissionError:
+        pass   # fichier créé par un autre compte du NAS : au pire, une génération de trop
 
 
 def trim_file(mp3: Path, start: float) -> None:
@@ -115,19 +183,24 @@ def trim_file(mp3: Path, start: float) -> None:
     tmp.replace(mp3)
 
 
-def trim_folder(folder: Path, ref: Path, indent: str = "  ") -> int:
-    """Coupe ce qui précède le générique dans chaque MP3 pas encore examiné avec cette
-    référence. Renvoie le nombre de fichiers coupés. Un MP3 où le générique est introuvable
-    n'est pas touché, et signalé une seule fois."""
-    rid = ref_id(ref)
+def trim_folder(folder: Path, refs: list, indent: str = "  ") -> int:
+    """Coupe ce qui précède le générique (l'un de `refs`) dans chaque MP3 pas encore tranché.
+    Renvoie le nombre de fichiers coupés. Un MP3 où aucun générique n'est trouvé n'est pas
+    touché, et signalé une seule fois."""
+    intros = Intros(refs)
     trimmed, missing = 0, []
     for mp3 in sorted(folder.glob("*.mp3")):
-        if _checked(mp3, rid):
+        if intros.checked(mp3):
             continue
-        start = find_intro(mp3, ref)
-        if start is None:
+        found = intros.locate(mp3)
+        if found is None:
             missing.append(mp3.name)
-            _mark(mp3, f"{rid} introuvable")
+            _mark(mp3, f"{intros.signature} introuvable")
+            continue
+        rid, start = found
+        if start < 0:
+            print(f"{indent}Pas de pub, l'épisode commence en plein générique : {mp3.name}")
+            _mark(mp3, f"{rid} {start:.1f} pas de pub, générique entamé")
             continue
         if start - MARGIN >= 0.5:
             trim_file(mp3, start - MARGIN)
@@ -223,4 +296,9 @@ def trim_by_witnesses(folder: Path, get_witnesses, indent: str = "  ") -> tuple:
 def cut_manually(mp3: Path, start: float) -> None:
     """Coupe tout ce qui précède `start` (le début du contenu, repéré à l'écoute)."""
     trim_file(mp3, max(0.0, start - MARGIN))
-    _mark(mp3, f"manuel {start:.2f} coupe manuelle (--cut)")
+    _mark(mp3, f"manuel {start:.2f} coupe manuelle")
+
+
+def mark_no_ad(mp3: Path) -> None:
+    """Vérifié à l'écoute : pas de pub. L'épisode n'est plus signalé ni examiné."""
+    _mark(mp3, "manuel 0 pas de pub")

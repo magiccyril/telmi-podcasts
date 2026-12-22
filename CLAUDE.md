@@ -27,9 +27,12 @@ Le dépôt est monté en sous-module dans homelab (`host-harbour/telmi-podcasts`
 
 ### Backoffice — web.py, web.css
 
-Second service du `docker-compose.yml` (`telmi-podcasts-web`), même image. Bibliothèque standard seulement (`http.server`), pages rendues côté serveur, sans JavaScript. Il importe `update.py` au lieu de recopier sa logique.
+Second service du `docker-compose.yml` (`telmi-podcasts-web`), même image. Bibliothèque standard seulement (`http.server`), pages rendues côté serveur. Il importe `update.py` au lieu de recopier sa logique.
 
 - **Aucune authentification** : c'est Authelia devant (vhost `telmi.*` dans homelab). Les POST d'un autre site sont refusés (`same_origin`). Les adresses de flux doivent être en http(s), car `urllib` lirait aussi `file://`.
+- **Couper une pub** (`/episode/<uuid>/<n° de section>/<clé>`, `cut.js`, seul JavaScript du site) : on repère le début à l'écoute, `cut_manually` coupe sous le verrou d'`update.py`. L'épisode d'avant la coupe est gardé dans `.originaux/<dossier>/<clé>.mp3` pour pouvoir annuler (à vider à la main si ça grossit). La clé vient de `match_key`, donc elle ne change pas quand les fichiers sont renumérotés. Le tag `telmi_intro` « manuel … » n'est jamais réexaminé.
+- Le pack n'est pas refait à chaque coupe : `update.py` régénère tout pack dont un MP3 est plus récent que son ZIP (`retouched`), donc à la mise à jour suivante. Le lecteur audio a besoin des requêtes `Range` (`send_audio`).
+- **Génériques** (`/generiques`) : écoute, nombre d'épisodes reconnus, retrait (le WAV est gardé). L'ajout se fait depuis la page d'un épisode, pour sa section ou toutes celles du pack.
 - **Il ne supprime jamais un MP3 ni un pack.** Retirer un pack déplace son entrée de `podcasts.json` vers `podcasts.retires.json`, uuid compris.
 - Une mise à jour lancée depuis la page est un `update.py` en sous-processus, avec le même verrou et un journal `logs/update-AAAA-MM-JJ-HHMMSS.log`.
 - Les résumés et « À regarder » (7 jours) viennent de **l'analyse du texte des journaux** (`parse_log`) : changer un `print` d'`update.py`, `intro.py` ou `download_podcast.py` peut la casser. Une pub signalée disparaît quand le tag `telmi_intro` du MP3 n'indique plus « introuvable ».
@@ -58,6 +61,12 @@ Quand un pack est filtré, sa couverture (`title.png`) vient de l'épisode reten
 ### Pubs — intro.py
 
 `--intro` enregistre 5 s du générique en WAV 8 kHz dans `intros/<titre>.wav` (versionné) et écrit `"intro"` sur le pack ou la section. Ensuite, à chaque `update.py`, `trim_folder` cherche ce générique dans les 180 premières secondes de chaque MP3 (énergie de 31 bandes par trame de 50 ms, corrélation normalisée, seuil 0,8) et coupe sans réencodage tout ce qui précède, moins une marge de 0,3 s. Chaque MP3 examiné reçoit un tag `TXXX:telmi_intro` (empreinte de la référence + position, ou « introuvable »), pour ne jamais être réanalysé ni recoupé. Mesures du 2026-10-15 sur « Le Petit Nicolas » : score de 0,998 sur le générique, 0,54–0,57 ailleurs, générique trouvé à 32 s ou 45 s selon la pub. La corrélation est très sensible au calage (0,74 décalé d'une demi-trame), d'où la recherche sur 5 calages de 10 ms. Conséquence : un fichier déjà coupé ne re-score que ~0,74 à 0 s. C'est sans importance grâce au tag.
+
+**Depuis le 2026-12-22 :**
+- **Plusieurs génériques par source** : `"intro"` est un chemin ou une liste (`intro_refs`). `--intro` et le backoffice en **ajoutent** un, dans un nouveau fichier horodaté.
+- **Épisode qui commence en plein générique.** La plateforme livre certains épisodes sans pub et amputés du début du générique (3 s pour la Grimm Académie, 10 s pour Wild), donc l'extrait de 5 s n'y est pas et l'épisode était signalé à tort. À côté de chaque `X.wav`, `X.suite.wav` contient les 20 s qui suivent le début du générique. Si l'extrait est introuvable, on cherche des morceaux de 5 s de cette suite en tête d'épisode : trouvés plus tôt que leur place normale, ils prouvent que l'épisode commence en plein générique, donc « pas de pub » et aucune coupe. Vérifié sur les 14 « introuvables » du NAS : 10 résolus (6 Grimm, 4 Wild), aucun faux positif sur les épisodes d'autres podcasts. ⚠️ Prendre la suite dans un épisode **récent** : celle de la saison 2 de la Grimm Académie ne reconnaît pas la saison 9.
+- **Ce qui est réexaminé** (`Intros.checked`) : seulement les épisodes sans tag, et les « introuvables » quand la liste des génériques ou leurs suites changent (empreinte `signature` dans le tag). Un épisode reconnu ou réglé à la main ne l'est plus jamais.
+- `_mark` garde la date du fichier : seule une vraie coupe fait régénérer le pack.
 
 **État des pubs par podcast (relevé du 2026-10-17)** :
 
@@ -302,7 +311,7 @@ telmi-podcasts/
 ├── update.py                 # Met à jour tous les packs de podcasts.json (point d'entrée habituel)
 ├── podcasts.json             # Ancien emplacement : la configuration vit sur le NAS (à supprimer après migration)
 ├── Dockerfile, docker-compose.yml, nightly.sh, requirements.txt  # mise à jour nocturne sur Harbour
-├── web.py, web.css           # Backoffice (service web du docker-compose)
+├── web.py, web.css, cut.js   # Backoffice (service web du docker-compose)
 ├── generate_pack.py          # Génère un pack Telmi depuis un dossier MP3 (build_pack)
 ├── download_podcast.py       # Télécharge les épisodes (Radio France ou RSS), filtre par titre
 ├── intro.py                  # Coupe les pubs avant le générique (détection audio)
