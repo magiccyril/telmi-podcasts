@@ -84,10 +84,10 @@ Quand un pack est filtré, sa couverture (`title.png`) vient de l'épisode reten
 
 | Podcast | Pub | Mesure |
 |---|---|---|
-| Pierrot et Poupouche | oui, 17 à 61 s | générique à 32 s dans « prennent le train » |
+| Pierrot et Poupouche | oui, 17 à 61 s | par témoins depuis le 2026-12-22 (`witness_rss`) |
 | La Grimm Académie | oui, ~51 à 63 s | générique à 61 s dans « Les Sottais du sommet S06-EP06 » |
 | Wild | oui, 27 à 53 s | générique à 32,5 s dans « Les chèvres » |
-| Le Petit Nicolas | oui | générique déjà enregistré le 2026-10-15 |
+| Le Petit Nicolas | oui | par témoins depuis le 2026-12-22 (`witness_rss`) |
 | Encore une histoire (pack de séries) | oui, 25 à 31 s, deux spots d'environ 14 s | **pas de générique de série** : l'histoire commence juste après la pub. Coupé une fois pour toutes, voir ci-dessous |
 | Belette et Ernest, À l'écoute !, Petit Lapin | non | vérifié à l'écoute |
 | Les Odyssées, Les Zinstrus (Radio France) | non | vérifié à l'écoute |
@@ -308,7 +308,10 @@ python3 download_podcast.py <URL> <dossier>   # URL + dossier de sortie personna
   - Bolduc a sa propre section, sans les compilations, l'interview ni le spectacle ;
   - « Histoires de Noël » regroupe l'atelier secret du Père Noël, La révolution de Noël et les 2 Noël de Koolaya.
 
-  Pierrot et Poupouche et Le Petit Nicolas, qui viennent du même flux, restent des packs à part.
+  Pierrot et Poupouche et Le Petit Nicolas restent des packs à part. Depuis le 2026-12-22, ils suivent **leur propre podcast** (plus complet : 64 et 72 épisodes, contre 14 et 7 repris dans « Encore une histoire »). Le Petit Nicolas a quatre sections, avec « Autres contes » en section « reste ». Leur générique n'y est pas celui de `intros/`, donc la pub se mesure par témoins (`"ads": "witness"`), pris dans « Encore une histoire » (`witness_rss`) :
+  - leurs propres épisodes écartés ne conviennent pas : les chansons de Pierrot ont le même générique que les histoires, et l'annonce du Petit Nicolas n'a pas de pub ;
+  - testé sur les 126 épisodes : pub coupée partout, dont 3 avec environ 2 s de trop ;
+  - 7 Pierrot gardent une annonce de spectacle de 31 s juste après la pub, à couper à la main.
 - **Numérotation étendue le 2026-10-18** : « S4E01 », « S02E03 », « PART 1 » et « 1ère partie ». Quand le numéro est en tête (« EP01 Mystère au camping - Dimanche »), la série est le texte qui suit, jusqu'au premier séparateur (`_series_after`). Sinon, tous les « EP01 … » d'une section, comme Bolduc, ne formaient qu'une série. L'ordre de tous les packs existants a été comparé avant et après la modification : il est identique.
 - **Option `"order": "episode"`** (`episode_order`, `episode_number`). Chaque motif de numérotation donne une clé de série et un numéro. La clé, c'est le texte avant le numéro, la saison pour « S01 - EP08 », ou la liste entière pour « 10. … ». Chaque série est triée par numéro, puis placée à la position de son épisode le plus récent. Un tri global par numéro mélangerait les séries d'un même thème. `renumber_files` tourne à chaque synchronisation et renvoie le nombre de renommages, ajoutés au total « nouveau(x) ou modifié(s) » : un changement d'ordre régénère donc le pack. Activée le 2026-10-17 sur Les Bestioles, Mini vulgaire, Tina, la Grimm Académie, Belette et Ernest, Wild et Les Odyssées. La section Nouveautés reste triée par date (tag `TDRC`).
 - **Doublons du flux** (deux titres identiques à la ponctuation près) : `dedupe_episodes` ne garde que le premier. Depuis que `renumber_files` tourne à chaque lancement, ce fichier unique recevait tour à tour les deux numéros d'ordre, et Wild était régénéré à chaque fois.

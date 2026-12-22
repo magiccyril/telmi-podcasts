@@ -323,7 +323,9 @@ class Witnesses:
     """Témoins pour la mesure des pubs (`"ads": "witness"`) : d'autres épisodes du même flux,
     téléchargés au même moment que les nouveaux, donc avec la même pub. Une seule fois par flux et
     par exécution, et seulement s'il y a un épisode à traiter. Pris parmi les épisodes que le pack
-    ne retient pas, pour ne jamais comparer un épisode à lui-même ni à sa propre série."""
+    ne retient pas, pour ne jamais comparer un épisode à lui-même ni à sa propre série.
+    `"witness_rss"` sur le pack les prend dans un autre flux qui diffuse la même pub, quand celui du
+    pack n'en a pas de bons (épisodes écartés au même générique, ou sans pub)."""
     COUNT = 2
 
     def __init__(self):
@@ -331,7 +333,8 @@ class Witnesses:
         self.by_feed: dict = {}
 
     def get(self, source: dict, cache: dict, avoid: set) -> list:
-        key = source_key(source)
+        # Avec les titres à éviter : deux packs peuvent prendre leurs témoins dans le même flux
+        key = (source_key(source), frozenset(avoid))
         if key not in self.by_feed:
             _, _, episodes = fetch(source, cache)
             if self.dir is None:
@@ -400,7 +403,7 @@ def sync_source(source: dict, args, cache: dict, indent: str = "  ", skip: Optio
             changed += trim_folder(out_dir, refs, indent)
     elif source.get("ads", ads) == "witness" and ad_ctx is not None:
         trimmed, unresolved = trim_by_witnesses(
-            out_dir, lambda: ad_ctx["witnesses"].get(source, cache, ad_ctx["avoid"]), indent)
+            out_dir, lambda: ad_ctx["witnesses"].get(ad_ctx["feed"] or source, cache, ad_ctx["avoid"]), indent)
         changed += trimmed
         if unresolved:
             ad_ctx["alerts"].append((ad_ctx["pack"], source["title"], out_dir, unresolved))
@@ -644,7 +647,8 @@ def run(args) -> None:
                 _, _, eps = fetch(src, cache)
                 avoid |= {ep["title"] for ep in by_words(src, eps)}
                 avoid |= {ep["title"] for ep in select_episodes(src, eps)}
-            ad_ctx = {"witnesses": witnesses, "avoid": avoid, "alerts": ad_alerts, "pack": title}
+            feed = {"rss": entry["witness_rss"]} if entry.get("witness_rss") else None
+            ad_ctx = {"witnesses": witnesses, "feed": feed, "avoid": avoid, "alerts": ad_alerts, "pack": title}
         try:
             if sections:
                 synced = []

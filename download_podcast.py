@@ -405,6 +405,8 @@ _EPISODE_PATTERNS = [
     (re.compile(r"(?:\bepisode|\bep\.?|\bpart(?:ie)?)\s*(\d+)|\((\d+)(?:er|e|eme)\s+episode\)"
                 r"|\b(\d+)(?:ere|eme|e)\s+partie"),
      lambda m, t: (t[:m.start()] or _series_after(t[m.end():]), int(m.group(1) or m.group(2) or m.group(3)))),
+    # « Chap. 12 - Tom Sawyer », « Chapitre 7 et 8 - … », « Chapitres 2 et 3 - … »
+    (re.compile(r"^chap(?:itres?)?\.?\s*(\d+)(?:\s+et\s+\d+)?"), lambda m, t: (_series_after(t[m.end():]), int(m.group(1)))),
 ]
 
 
