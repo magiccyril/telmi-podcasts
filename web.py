@@ -552,6 +552,18 @@ def podcast_page(source: dict, cache: dict) -> tuple:
     return _shows[key]
 
 
+def podcast_link(entry: dict, index: int) -> str:
+    """« Voir le podcast ». L'adresse n'est cherchée qu'au clic (/podcast/…), pour ne pas ralentir
+    les pages qui listent plusieurs podcasts."""
+    title = sources(entry)[index]["title"]
+    return (f'<a href="/podcast/{entry["uuid"]}/{index}" target="_blank" rel="noopener" '
+            f'aria-label="Voir le podcast de {e(title)}">Voir le podcast</a>')
+
+
+def one_podcast(entry: dict) -> bool:
+    return len({update.source_key(s) for s in sources(entry)}) == 1
+
+
 def source_line(section: dict, cache: dict) -> str:
     """« Source : … », en tête de la page d'une section."""
     name, url = podcast_page(section, cache)
@@ -1168,6 +1180,8 @@ def page_pack(uid: str) -> Optional[bytes]:
                     filt += f"<p>Seulement les titres contenant : {e(', '.join(src['include']))}</p>"
                 if src.get("exclude"):
                     filt += f"<p>Sauf les titres contenant : {e(', '.join(src['exclude']))}</p>"
+            if not one_podcast(entry):
+                filt += f"<p>{podcast_link(entry, n_src)}</p>"
             content = filt + (f'<ol class="rows">{rows}</ol>' if rows else "<p>Aucun épisode téléchargé.</p>")
             if entry.get("sections"):
                 opened = " open" if todo or any(i["ad_missed"] for i in infos) else ""
@@ -1196,7 +1210,8 @@ def page_pack(uid: str) -> Optional[bytes]:
         + f'<a class="button" href="/titres/{uid}">Titres et pochette</a>'
         + f'<a class="button" href="/retirer/{uid}">Retirer</a>')
     body = (f'<section class="pack-head"><img src="{e(cover_url(entry))}" alt=""><div><h1>{e(entry["title"])}</h1>'
-            f'<p>{plural(total, "épisode")}, version {entry.get("version", 0)}, source : {e(", ".join(origin))}</p>'
+            f'<p>{plural(total, "épisode")}, version {entry.get("version", 0)}, source : {e(", ".join(origin))}'
+            f'{". " + podcast_link(entry, 0) if one_podcast(entry) else ""}</p>'
             f'<div class="actions">{actions}</div></div></section>{note}<section>{"".join(blocks)}</section>{intro_block(entry, all_infos)}')
     return layout(entry["title"], body, "packs")
 
@@ -1285,18 +1300,21 @@ def page_sections(uid: str) -> Optional[bytes]:
     cache = feeds(entry)
     chosen = selection(entry, cache)
     new = f"/section/{uid}/nouvelle"
+    single = one_podcast(entry)
+    show = f"<p>{podcast_link(entry, 0)}</p>" if single else ""
     busy = '<p class="notice">Une mise à jour est en cours : les sections seront modifiables quand elle sera finie.</p>' if lock_text() else ""
     if not entry.get("sections"):
         body = f"""<p>Ce pack n'a pas de sections : ses {plural(len(chosen[0]), "épisode")} sont dans une seule liste. En ajoutant une section, le menu demandera d'abord de choisir une section, puis un épisode. Les épisodes que tu ne choisis pas iront dans une section à part.</p>
 <div class="actions"><a class="button primary" href="{new}">Découper en sections</a></div>"""
-        return layout("Sections", f'<section class="narrow"><p><a href="/pack/{uid}">{e(entry["title"])}</a></p><h1>Sections</h1>{busy}{body}</section>', "packs")
+        return layout("Sections", f'<section class="narrow"><p><a href="/pack/{uid}">{e(entry["title"])}</a></p><h1>Sections</h1>{show}{busy}{body}</section>', "packs")
     rows = ""
     for i, (s, sel) in enumerate(zip(entry["sections"], chosen)):
         how = ("Le reste des épisodes" if s.get("others") else "Choisis à la main" if s.get("manual")
                else ", ".join(s.get("include", [])) or "Tout le podcast")
         extra = len(s.get(update.ADDED, [])) if not s.get("others") and not s.get("manual") else 0
         how += f", et {plural(extra, 'épisode')} à la main" if extra else ""
-        rows += (f'<li><span><a href="/section/{uid}/{i}">{e(s["title"])}</a><br><small>{e(how[:160])}{"…" if len(how) > 160 else ""}</small></span>'
+        rows += (f'<li><span><a href="/section/{uid}/{i}">{e(s["title"])}</a><br><small>{e(how[:160])}{"…" if len(how) > 160 else ""}'
+                 f'{"" if single else " · " + podcast_link(entry, i)}</small></span>'
                  f'<span>{plural(len(sel), "épisode")}</span></li>')
     start = "" if entry.get("version") or lock_text() else button("/lancer", "Télécharger ce pack", {"uuid": uid})
     spare = spare_episodes(entry, cache, chosen)
@@ -1305,7 +1323,7 @@ def page_sections(uid: str) -> Optional[bytes]:
         items = "".join(f'<li><span>{e(x["title"])}</span><time>{e(feed_date(x))}</time></li>' for x in spare[:15])
         left = (f'<h2>{plural(len(spare), "épisode")} dans aucune section</h2><p>Ils ne sont pas téléchargés. Voici les plus récents. '
                 f'Pour en prendre, ajoute une section ou modifie celle qui leur convient.</p><ul class="rows">{items}</ul>')
-    return layout("Sections", f"""<section class="narrow"><p><a href="/pack/{uid}">{e(entry["title"])}</a></p><h1>Sections</h1>{busy}
+    return layout("Sections", f"""<section class="narrow"><p><a href="/pack/{uid}">{e(entry["title"])}</a></p><h1>Sections</h1>{show}{busy}
 <ol class="rows">{rows}</ol><div class="actions"><a class="button primary" href="{new}">Ajouter une section</a>{start}</div>{left}</section>""", "packs")
 
 
@@ -1910,6 +1928,13 @@ class Handler(BaseHTTPRequestHandler):
         elif parts[0] == "extrait" and len(parts) == 2:
             if wav := intro_file(unquote(parts[1])):
                 return self.send_audio(wav, "audio/wav")
+        elif parts[0] == "podcast" and len(parts) == 3:
+            entry = next((x for x in entries() if x.get("uuid") == parts[1]), None)
+            if entry and parts[2].isdigit() and int(parts[2]) < len(sources(entry)):
+                source = sources(entry)[int(parts[2])]
+                if to := podcast_page(source, feeds({"title": source["title"], **{k: source[k] for k in ("radiofrance", "rss") if k in source}}))[1]:
+                    return self.redirect(to)
+                return self.reply(page_message("Page introuvable", "L'adresse de ce podcast n'a pas été trouvée. Réessaie plus tard."), 404)
         elif parts[0] == "sections" and len(parts) == 2:
             page = page_sections(parts[1])
         elif parts[0] == "section" and len(parts) == 3:
