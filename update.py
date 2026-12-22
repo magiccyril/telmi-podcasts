@@ -24,6 +24,9 @@ Format d'une entrée de podcasts.json :
               optionnellement include / exclude / folder : on choisit la section, puis l'épisode
   intro       (optionnel, sur un pack ou une section) extrait du générique, ou liste d'extraits,
               posé par --intro ou le backoffice : tout ce qui le précède (les pubs) est coupé
+  added_titles, moved_titles, excluded_titles   (posés par le backoffice) choix par épisode,
+              qui passent avant include / exclude
+  rebuild     (posé par le backoffice) refaire le pack même sans nouvel épisode
   uuid        identifiant fixe du pack : Telmi le reconnaît d'une génération à l'autre
   version     dernière version générée (0 = jamais générée), incrémentée à chaque génération
 """
@@ -44,7 +47,7 @@ from typing import Optional
 
 from download_podcast import (
     assign_stems, dedupe_episodes, download_file, episode_order, filter_episodes, find_existing, get_show_id, normalize, pick_show_interactively,
-    radiofrance_episodes, rss_episodes, safe_folder_name, sync_folder,
+    radiofrance_episodes, rss_episodes, safe_folder_name, sync_folder, title_key,
 )
 from generate_pack import DEFAULT_QUESTION, build_grouped_pack, build_pack, pack_slug
 from intro import cut_manually, save_reference, trim_by_witnesses, trim_folder
@@ -188,6 +191,32 @@ def taken_by_siblings(section: dict, sections: list, cache: dict) -> set:
     return taken
 
 
+# Choix faits épisode par épisode au backoffice, dans la section concernée. Ils passent avant les
+# mots-clés. Des titres complets, comparés par title_key.
+ADDED = "added_titles"         # rangé ici (ou laissé ici, pour la section « reste »)
+MOVED = "moved_titles"         # rangé dans une autre section
+EXCLUDED = "excluded_titles"   # exclu du pack
+
+
+def title_keys(source: dict, *fields: str) -> set:
+    return {title_key(t) for f in fields for t in source.get(f, [])}
+
+
+def select_episodes(source: dict, episodes: list, skip: Optional[set] = None) -> list:
+    """Les épisodes d'une source : ses filtres, moins `skip`, puis les choix faits à la main."""
+    kept = {id(ep) for ep in filter_episodes(episodes, source.get("include"), source.get("exclude"))
+            if ep["title"] not in (skip or ())}
+    added, dropped = title_keys(source, ADDED), title_keys(source, MOVED, EXCLUDED)
+    if not added and not dropped:
+        return [ep for ep in episodes if id(ep) in kept]
+    out = []
+    for ep in episodes:
+        key = title_key(ep["title"])
+        if key not in dropped and (id(ep) in kept or key in added):
+            out.append(ep)
+    return out
+
+
 def retouched(folders: list, zip_path: Path) -> list:
     """Les MP3 modifiés après la génération du pack."""
     built = zip_path.stat().st_mtime
@@ -238,9 +267,7 @@ def sync_source(source: dict, args, cache: dict, indent: str = "  ", skip: Optio
     coupe les pubs si un générique est connu. `skip` : titres à ignorer (section « reste »).
     Renvoie (dossier, nombre de fichiers ajoutés ou modifiés), ou None si la source n'a rien donné."""
     _, cover, episodes = fetch(source, cache)
-    episodes = filter_episodes(episodes, source.get("include"), source.get("exclude"))
-    if skip:
-        episodes = [ep for ep in episodes if ep["title"] not in skip]
+    episodes = select_episodes(source, episodes, skip)
     if source.get("order", order) == "episode":
         episodes = episode_order(episodes)
     if not episodes:
@@ -505,7 +532,7 @@ def run(args) -> None:
 
     cache: dict = {}
     built, failed = [], []
-    to_sort = []  # (pack, section « reste », nombre d'épisodes arrivés)
+    to_sort = []  # (pack, section « reste », nombre d'épisodes à ranger)
     witnesses = Witnesses()
     ad_alerts: list = []  # (pack, section, dossier, fichiers dont la pub n'a pas été mesurée)
 
@@ -519,6 +546,7 @@ def run(args) -> None:
             for src in sections or [entry]:
                 _, _, eps = fetch(src, cache)
                 avoid |= {ep["title"] for ep in filter_episodes(eps, src.get("include"), src.get("exclude"))}
+                avoid |= {ep["title"] for ep in select_episodes(src, eps)}
             ad_ctx = {"witnesses": witnesses, "avoid": avoid, "alerts": ad_alerts, "pack": title}
         try:
             if sections:
@@ -533,7 +561,11 @@ def run(args) -> None:
                     if result:
                         synced.append((section["title"], *result))
                         if section.get("others") and known and result[1]:
-                            to_sort.append((title, section["title"], result[1]))
+                            _, _, eps = fetch(section, cache)
+                            placed = title_keys(section, ADDED)
+                            n = sum(title_key(ep["title"]) not in placed for ep in select_episodes(section, eps, skip))
+                            if n:
+                                to_sort.append((title, section["title"], n))
             else:
                 result = sync_source(entry, args, cache, ad_ctx=ad_ctx)
                 synced = [(title, *result)] if result else []
@@ -549,6 +581,8 @@ def run(args) -> None:
         # MP3 retouchés depuis la dernière génération (pub coupée à la main, ici ou au backoffice)
         if zip_path.exists():
             changed = changed or len(retouched([d for _, d, _ in synced], zip_path))
+        # Épisode rangé, exclu ou remis au backoffice : rien ne le montre dans les dossiers
+        changed = changed or int(bool(entry.get("rebuild")))
         if not changed and zip_path.exists() and entry["version"] and not args.force:
             print(f"  À jour.")
             continue
@@ -585,8 +619,8 @@ def run(args) -> None:
         print("\n" + "=" * 40)
         print("Épisodes non classés (aucun mot-clé ne les prévoit), à ranger dans un thème si besoin :")
         for pack, section, n in to_sort:
-            print(f"  {pack} › {section} : {n} épisode(s)" + (" à télécharger" if args.dry_run else " arrivé(s)"))
-        print("  → voir la liste avec : python3 update.py --dry-run \"<pack>\"")
+            print(f"  {pack} › {section} : {n} épisode(s)")
+        print("  → les ranger, ou les laisser là, depuis le backoffice")
     if args.dry_run:
         return
     print("\n" + "=" * 40)
@@ -609,6 +643,7 @@ def load_config_merge(updated: dict) -> list:
     for entry in entries:
         if entry.get("uuid") == updated["uuid"]:
             entry["version"] = updated["version"]
+            entry.pop("rebuild", None)
     return entries
 
 

@@ -39,7 +39,7 @@ from PIL import Image
 import update
 from download_podcast import (
     filter_episodes, get_show_id, match_key, normalize, radiofrance_episodes, rss_episodes,
-    safe_folder_name, search_shows,
+    safe_folder_name, search_shows, title_key,
 )
 from generate_pack import extract_date, extract_title, pack_slug
 from intro import SUITE_SECONDS, cut_manually, mark_no_ad, ref_id, save_reference, suite_path
@@ -48,7 +48,9 @@ DATA = update.DEFAULT_DATA
 REMOVED = "podcasts.retires.json"   # packs retirés, avec leur uuid : on peut les remettre
 LOG_NAME = re.compile(r"^update-(\d{4}-\d{2}-\d{2})(?:-([\w-]+))?\.log$")
 ORIGINALS = ".originaux"             # épisodes d'avant leur coupe, pour pouvoir l'annuler
+SET_ASIDE = ".exclus"                # épisodes exclus d'un pack, pour pouvoir les remettre
 ALERT_DAYS = 7
+ALERT_MAX = 6                        # épisodes à ranger listés sur l'accueil, par section
 STATIC = {"/style.css": ("web.css", "text/css; charset=utf-8"),
           "/cut.js": ("cut.js", "text/javascript; charset=utf-8")}
 
@@ -145,6 +147,22 @@ def pending(entry: dict) -> int:
     return len(update.retouched([f for f in folders if f.is_dir()], zip_path))
 
 
+def unsorted(source: dict, files: list, infos: list) -> list:
+    """Les épisodes d'une section « reste » que personne n'a encore rangés ni laissés là."""
+    if not source.get("others"):
+        return []
+    placed = update.title_keys(source, update.ADDED)
+    return [f for f, i in zip(files, infos) if title_key(i["title"]) not in placed]
+
+
+def shelves(entry: dict, index: int) -> list:
+    """Les autres sections où ranger un épisode : celles du même podcast, sinon la mise à jour ne
+    l'y retrouverait pas."""
+    here = sources(entry)[index]
+    return [(i, s) for i, s in enumerate(sources(entry))
+            if i != index and update.source_key(s) == update.source_key(here)]
+
+
 def lock_text() -> str:
     try:
         return (DATA / update.LOCK_NAME).read_text().strip()
@@ -169,7 +187,7 @@ _runs: dict = {}
 
 def parse_log(text: str) -> dict:
     """Résume un journal d'update.py : épisodes téléchargés, packs régénérés, alertes, état."""
-    run = {"downloads": [], "built": [], "ads": [], "unsorted": [], "errors": [], "state": "interrompue"}
+    run = {"downloads": [], "built": [], "ads": [], "errors": [], "state": "interrompue"}
     pack = section = ""
     tail = ""   # bloc final en cours de lecture
     for line in text.splitlines():
@@ -186,7 +204,7 @@ def parse_log(text: str) -> dict:
         elif s.startswith("Pub non mesurée"):
             tail = "ads"
         elif s.startswith("Épisodes non classés"):
-            tail = "unsorted"
+            tail = ""   # l'accueil le voit dans les dossiers
         elif s.startswith(("Packs à importer", "Packs régénérés")):
             tail, run["state"] = "built", "terminée"
         elif s == "Rien de nouveau.":
@@ -198,8 +216,6 @@ def parse_log(text: str) -> dict:
             run["errors"].append(f"{where} : {s}" if where else s)
         elif tail == "ads" and (m := re.match(r"^(.+) › (.+) : (.+\.mp3)$", s)):
             run["ads"].append((m[1], m[2], m[3]))
-        elif tail == "unsorted" and (m := re.match(r"^(.+) › (.+) : (\d+) épisode", s)):
-            run["unsorted"].append((m[1], m[2], int(m[3])))
         elif tail == "built" and s.endswith(".zip"):
             run["built"].append(Path(s).stem.replace("_", " "))
     if any("Traceback" in x for x in run["errors"]):
@@ -250,10 +266,15 @@ def alerts(all_runs: list, packs: list) -> list:
                     out.append(("Pub non coupée", f"{mp3_info(hit)['title']} ({pack})",
                                 f"/episode/{episode_url(entry['uuid'], n_src, hit)}"))
                     break
-        for pack, section, n in run["unsorted"]:
-            entry = by_title.get(pack)
-            if entry:
-                out.append(("À ranger", f"{n} épisode{'s' * (n > 1)} dans « {section} » ({pack})",
+    for entry in packs:
+        for n_src, src in enumerate(sources(entry)):
+            files = mp3s(src) if src.get("others") else []
+            todo = unsorted(src, files, [mp3_info(f) for f in files])
+            for f in todo[:ALERT_MAX]:
+                out.append(("À ranger", f"{mp3_info(f)['title']} ({entry['title']})",
+                            f"/episode/{episode_url(entry['uuid'], n_src, f)}"))
+            if len(todo) > ALERT_MAX:
+                out.append(("À ranger", f"{len(todo) - ALERT_MAX} de plus dans « {src['title']} » ({entry['title']})",
                             f"/pack/{entry['uuid']}"))
     return out
 
@@ -354,6 +375,96 @@ def edit_episode(path: Path, action: str, start: float = 0) -> None:
         raise Refused("Une mise à jour est en cours. Réessaie quand elle sera finie.")
     finally:
         _tags.pop(path, None)
+
+
+def set_choice(source: dict, field: str, title: str, on: bool) -> None:
+    left = [t for t in source.get(field, []) if title_key(t) != title_key(title)]
+    if on:
+        left.append(title)
+    if left:
+        source[field] = left
+    else:
+        source.pop(field, None)
+
+
+def move_file(src: Path, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    os.rename(src, dest)
+
+
+def aside(source: dict) -> Path:
+    return DATA / SET_ASIDE / update.source_dir(source, DATA).name
+
+
+def excluded_file(source: dict, title: str) -> Optional[Path]:
+    folder = aside(source)
+    return next((f for f in folder.glob("*.mp3") if title_key(extract_title(f)) == title_key(title)), None) if folder.is_dir() else None
+
+
+def sort_episode(uid: str, index: int, action: str, path: Optional[Path] = None, to: str = "", title: str = "") -> int:
+    """Range un épisode dans une autre section (`move`), le laisse dans la section « reste »
+    (`keep`), l'exclut du pack (`exclude`) ou l'y remet (`restore`). Renvoie sa section.
+    Le fichier est déplacé tout de suite, le pack refait à la mise à jour suivante."""
+    try:
+        with update.UpdateLock(DATA), CONFIG_LOCK:
+            current = entries()
+            entry = next((x for x in current if x.get("uuid") == uid), None)
+            if not entry or index >= len(sources(entry)):
+                raise Refused("Ce pack n'existe plus.")
+            source, moves, target = sources(entry)[index], [], index
+            if action == "restore":
+                if title_key(title) not in update.title_keys(source, update.EXCLUDED):
+                    raise Refused("Cet épisode n'est pas exclu.")
+                set_choice(source, update.EXCLUDED, title, False)
+                # Fichier disparu : la prochaine mise à jour le téléchargera de nouveau
+                if (old := excluded_file(source, title)):
+                    moves.append((old, update.source_dir(source, DATA) / old.name))
+            else:
+                if not path.is_file():
+                    raise Refused("Cet épisode vient d'être renommé. Recharge la page du pack.")
+                title = extract_title(path)
+            if action == "keep":
+                if not source.get("others"):
+                    raise Refused("Cet épisode est déjà dans un thème.")
+                set_choice(source, update.ADDED, title, True)
+            elif action == "exclude":
+                if sum(len(mp3s(s)) for s in sources(entry)) < 2:
+                    raise Refused("C'est le dernier épisode du pack. Retire plutôt le pack.")
+                set_choice(source, update.EXCLUDED, title, True)
+                moves.append((path, aside(source) / path.name))
+            elif action == "move":
+                target = int(to) if to.isdigit() else -1
+                dest = dict(shelves(entry, index)).get(target)
+                if dest is None:
+                    raise Refused("Choisis une section.")
+                if any(title_key(mp3_info(f)["title"]) == title_key(title) for f in mp3s(dest)):
+                    raise Refused(f"Cet épisode est déjà dans « {dest['title']} ». Tu peux l'exclure d'ici.")
+                set_choice(source, update.ADDED, title, False)
+                set_choice(source, update.MOVED, title, True)
+                for field in (update.MOVED, update.EXCLUDED):
+                    set_choice(dest, field, title, False)
+                set_choice(dest, update.ADDED, title, True)
+                moved = update.source_dir(dest, DATA) / path.name
+                moves.append((path, moved))
+                if original_of(path).is_file():   # la coupe reste annulable
+                    moves.append((original_of(path), original_of(moved)))
+            if any(dest.exists() for _, dest in moves):
+                raise Refused("Un fichier du même nom existe déjà à cet endroit.")
+            if action != "keep":
+                entry["rebuild"] = True
+            done = []
+            try:
+                for src, dest in moves:
+                    move_file(src, dest)
+                    done.append((src, dest))
+                write_json(update.CONFIG, current)
+            except BaseException:
+                for src, dest in reversed(done):
+                    move_file(dest, src)
+                raise
+            return target
+    except SystemExit:
+        raise Refused("Une mise à jour est en cours. Réessaie quand elle sera finie.")
 
 
 def add_intro(uid: str, index: int, path: Path, start: float, everywhere: bool) -> None:
@@ -564,9 +675,11 @@ def page_pack(uid: str) -> Optional[bytes]:
             files = mp3s(src)
             infos = list(pool.map(mp3_info, files))
             total += len(infos)
+            todo = set(unsorted(src, files, infos))
             rows = "".join(
                 f'<li><span><a href="/episode/{episode_url(uid, n_src, f)}">{e(i["title"])}</a>'
-                f'{" <span class=tag>Pub non coupée</span>" if i["ad_missed"] else ""}</span>'
+                f'{" <span class=tag>Pub non coupée</span>" if i["ad_missed"] else ""}'
+                f'{" <span class=tag>À ranger</span>" if f in todo else ""}</span>'
                 f'<time>{e(short_date(i["date"]))}</time></li>' for f, i in zip(files, infos))
             filt = ""
             if src.get("others"):
@@ -578,7 +691,7 @@ def page_pack(uid: str) -> Optional[bytes]:
                     filt += f"<p>Sauf les titres contenant : {e(', '.join(src['exclude']))}</p>"
             content = filt + (f'<ol class="rows">{rows}</ol>' if rows else "<p>Aucun épisode téléchargé.</p>")
             if entry.get("sections"):
-                opened = " open" if any(i["ad_missed"] for i in infos) else ""
+                opened = " open" if todo or any(i["ad_missed"] for i in infos) else ""
                 blocks.append(f'<details{opened}><summary>{e(src["title"])} <span>{plural(len(infos), "épisode")}</span></summary>{content}</details>')
             else:
                 blocks.append(content)
@@ -589,6 +702,15 @@ def page_pack(uid: str) -> Optional[bytes]:
     note = (f'<p class="notice">{plural(n_edit, "épisode")} modifié{"s" * (n_edit > 1)} depuis la dernière génération. '
             f'Le pack sera refait à la prochaine mise à jour, ou tout de suite avec « Mettre à jour ce pack ».</p>'
             if n_edit and not busy else "")
+    if entry.get("rebuild") and not n_edit and not busy:
+        note = ('<p class="notice">Des épisodes ont été rangés, exclus ou remis. Le pack sera refait à la prochaine '
+                'mise à jour, ou tout de suite avec « Mettre à jour ce pack ».</p>')
+    gone = "".join(
+        f'<li><span>{e(t)}</span>'
+        f'{"" if busy else button("/remettre-episode", "Remettre", {"uuid": uid, "section": n, "title": t})}</li>'
+        for n, s in enumerate(sources(entry)) for t in s.get(update.EXCLUDED, []))
+    if gone:
+        blocks.append(f'<h2>Épisodes exclus</h2><p>Ils ne sont plus dans le pack. Leur fichier est gardé sur le NAS.</p><ul class="rows">{gone}</ul>')
     actions = "" if busy else (
         button("/lancer", "Mettre à jour ce pack", {"uuid": uid}, "primary")
         + f'<a class="button" href="/retirer/{uid}">Retirer</a>')
@@ -625,6 +747,13 @@ def page_episode(uid: str, index: str, key: str) -> Optional[bytes]:
     undo = ""
     if original_of(path).is_file():
         undo = button(f"/annuler/{base}", "Annuler la coupe")
+    waiting = [(i, f) for i, s in enumerate(sources(entry)) if s.get("others")
+               for f in unsorted(s, mp3s(s), [mp3_info(x) for x in mp3s(s)])]
+    to_sort = path in [f for _, f in waiting]
+    if to_sort:
+        note += '<p><span class="tag">À ranger</span> Aucun thème ne prévoit cet épisode. <a href="#ranger">Le ranger</a></p>'
+    elif waiting:
+        note += f'<p><a href="/episode/{episode_url(uid, *waiting[0])}">Épisode suivant à ranger : {e(mp3_info(waiting[0][1])["title"])}</a></p>'
     no_ad = button(f"/sans-pub/{base}", "Il n'y a pas de pub") if info["ad_missed"] else ""
     # L'adresse du son change avec le fichier : le navigateur ne rejoue pas l'ancienne version
     version = path.stat().st_mtime_ns
@@ -647,10 +776,24 @@ def page_episode(uid: str, index: str, key: str) -> Optional[bytes]:
 <p>Enregistre-le : la pub qui le précède sera coupée automatiquement dans les épisodes non reconnus et dans les prochains. Le début saisi au-dessus doit être celui du générique, pas de l'histoire.</p>
 {scope}<div class="actions"><button formaction="/generique/{base}">Enregistrer ce générique</button></div></details></form>"""
     extra = f'<div class="actions">{no_ad}{undo}</div>' if (no_ad or undo) and not lock_text() else ""
+    sorting = ""
+    if not lock_text():
+        others = shelves(entry, int(index))
+        choice = ""
+        if others:
+            options = "".join(f'<option value="{i}">{e(s["title"])}</option>' for i, s in others)
+            keep = f'<div class="actions">{button(f"/laisser/{base}", "Laisser ici")}</div>' if to_sort else ""
+            choice = (f'<p>Il est dans « {e(src["title"])} ».</p>{keep}'
+                      f'<form method="post" action="/ranger/{base}" class="stack"><label for="to">Ranger dans</label>'
+                      f'<div class="line"><select id="to" name="to" required><option value="">Choisir une section</option>{options}</select>'
+                      f'<button>Ranger</button></div></form>')
+        sorting = (f'<h2 id="ranger">Place dans le pack</h2>{choice}<details><summary>Exclure cet épisode</summary>'
+                   f'<p>Il disparaîtra du pack et ne sera plus téléchargé. Tu pourras le remettre depuis la page du pack.</p>'
+                   f'{button(f"/exclure/{base}", "Exclure du pack")}</details>')
     script = "" if lock_text() else '<script src="/cut.js" defer></script>'
     body = f"""<section class="narrow"><p><a href="/pack/{uid}">{e(entry["title"])}</a></p>
 <h1>{e(info["title"])}</h1>{note}<audio controls preload="metadata" src="/audio/{base}?v={version}"></audio>
-{tools}{extra}</section>{script}"""
+{tools}{extra}{sorting}</section>{script}"""
     return layout(info["title"], body, "packs")
 
 
@@ -959,6 +1102,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self.redirect("/generiques")
             edit_episode(found[1], {"couper": "cut", "annuler": "undo", "sans-pub": "none"}[parts[0]], start)
             return self.redirect("/episode/" + "/".join(parts[1:]))
+        if len(parts) == 4 and parts[0] in ("ranger", "laisser", "exclure"):
+            found = find_episode(*parts[1:])
+            if not found:
+                raise Refused("Cet épisode n'existe plus.")
+            target = sort_episode(parts[1], int(parts[2]), {"ranger": "move", "laisser": "keep", "exclure": "exclude"}[parts[0]],
+                                  found[1], form.get("to", ""))
+            if parts[0] == "exclure":
+                return self.redirect(f"/pack/{parts[1]}")
+            return self.redirect(f"/episode/{parts[1]}/{target}/{parts[3]}")
+        if path == "/remettre-episode":
+            if not form.get("section", "").isdigit():
+                raise Refused("Cette section n'existe pas.")
+            sort_episode(form.get("uuid", ""), int(form["section"]), "restore", title=form.get("title", ""))
+            return self.redirect(f"/pack/{form['uuid']}")
         if path == "/generique-retirer":
             remove_intro(form.get("uuid", ""), form.get("ref", ""))
             return self.redirect("/generiques")

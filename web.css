@@ -58,7 +58,7 @@ pre { overflow-x: auto; font-size: .8rem; background: var(--panel); border: 1px 
 .stack label { display: grid; gap: 6px; }
 .stack .check { display: flex; gap: 8px; align-items: center; }
 .line { display: flex; gap: 10px; }
-input:not([type=checkbox]) { font: inherit; width: 100%; padding: 9px 12px; border-radius: 8px; border: 1px solid var(--soft); background: var(--panel); color: var(--ink); }
+input:not([type=checkbox]), select { font: inherit; width: 100%; padding: 9px 12px; border-radius: 8px; border: 1px solid var(--soft); background: var(--panel); color: var(--ink); }
 .notice { background: var(--tag); color: var(--on-tag); padding: 10px 14px; border-radius: 8px; }
 nav { flex-wrap: wrap; }
 .rows li.intro { flex-wrap: wrap; padding: 14px 0; }

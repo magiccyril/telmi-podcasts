@@ -21,6 +21,8 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Callable, Optional, Union
 
+from mutagen.id3 import ID3
+
 API_BASE = "https://api.radiofrance.fr/v1"
 HEADERS = {
     "Accept": "application/x.radiofrance.mobileapi+json",
@@ -310,6 +312,17 @@ def match_key(name: str, numbered: bool = True) -> str:
     return re.sub(r"[\s_]+", "_", unicodedata.normalize("NFC", name))
 
 
+def title_key(title: str) -> str:
+    """Clé d'un titre complet, la même pour le titre du flux et celui du tag ID3."""
+    return match_key(safe_name(title, max_len=10**6), numbered=False)
+
+
+def _long_stem(title: str) -> str:
+    """Nom d'un titre en collision après 60 caractères, cf. assign_stems."""
+    full = safe_name(title, max_len=10**6)
+    return f"{safe_name(title)[:53]}_{hashlib.sha1(full.encode()).hexdigest()[:6]}"
+
+
 def assign_stems(episodes: list) -> list:
     """Fixe ep["stem"], le nom de fichier (sans préfixe d'ordre) de chaque épisode : safe_name
     du titre, tronqué à 60 caractères. Deux titres longs qui ne diffèrent qu'après le 60e
@@ -323,11 +336,7 @@ def assign_stems(episodes: list) -> list:
     for eps in groups.values():
         fulls = {match_key(safe_name(ep["title"], max_len=10**6), numbered=False) for ep in eps}
         for ep in eps:
-            stem = safe_name(ep["title"])
-            if len(fulls) > 1:
-                full = safe_name(ep["title"], max_len=10**6)
-                stem = f"{stem[:53]}_{hashlib.sha1(full.encode()).hexdigest()[:6]}"
-            ep["stem"] = stem
+            ep["stem"] = _long_stem(ep["title"]) if len(fulls) > 1 else safe_name(ep["title"])
     return episodes
 
 
@@ -347,6 +356,27 @@ def dedupe_episodes(episodes: list) -> list:
 
 def ep_stem(ep: dict) -> str:
     return ep.get("stem") or safe_name(ep["title"])
+
+
+def adopt_renamed(out_dir: Path, episodes: list) -> int:
+    """Quand un titre long entre dans un dossier ou en sort (rangé ailleurs, exclu), une collision
+    apparaît ou disparaît, et le nom attendu de l'autre épisode change (cf. assign_stems). On
+    renomme son fichier au lieu de le télécharger une seconde fois."""
+    renamed = 0
+    for ep in episodes:
+        if len(safe_name(ep["title"])) < 60 or find_existing(out_dir, ep["title"], ep_stem(ep)):
+            continue
+        for stem in (safe_name(ep["title"]), _long_stem(ep["title"])):
+            old = find_existing(out_dir, ep["title"], stem)
+            try:
+                same = old and title_key(str(ID3(old)["TIT2"])) == title_key(ep["title"])
+            except Exception:
+                same = False
+            if same:
+                old.rename(out_dir / f"{old.stem.split('_')[0]}_{ep_stem(ep)}.mp3")
+                renamed += 1
+                break
+    return renamed
 
 
 def find_existing(out_dir: Path, title: str, stem: Optional[str] = None) -> Optional[Path]:
@@ -445,7 +475,7 @@ def sync_folder(episodes: list, out_dir: Path, cover_url: Optional[str] = None) 
     download_show_cover(cover_url, out_dir)
 
     pad = len(str(total))
-    new_count = 0
+    new_count = adopt_renamed(out_dir, episodes)
 
     for idx, ep in enumerate(episodes, start=1):
         title = ep["title"]
