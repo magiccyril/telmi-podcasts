@@ -53,7 +53,9 @@ SET_ASIDE = ".exclus"                # épisodes exclus d'un pack, pour pouvoir 
 ALERT_DAYS = 7
 ALERT_MAX = 6                        # épisodes à ranger listés sur l'accueil, par section
 STATIC = {"/style.css": ("web.css", "text/css; charset=utf-8"),
-          "/cut.js": ("cut.js", "text/javascript; charset=utf-8")}
+          "/cut.js": ("cut.js", "text/javascript; charset=utf-8"),
+          "/card.js": ("card.js", "text/javascript; charset=utf-8")}
+CARDS = ".cartes.json"               # cartes SD déjà synchronisées : nom, date, version des packs
 
 CONFIG_LOCK = threading.Lock()   # lecture-modification-écriture de podcasts.json
 RUN_LOCK = threading.Lock()
@@ -806,6 +808,132 @@ def start_update(title: str = "") -> None:
         threading.Thread(target=RUN.wait, daemon=True).start()
 
 
+# --- Cartes SD ---
+# La copie est faite par le navigateur (card.js) ; ici, on lui dit quoi copier et on sert les fichiers.
+
+_plans: dict = {}
+PLAN_LOCK = threading.Lock()
+
+
+def fingerprint(path: Path, size: int) -> str:
+    """Empreinte d'un fichier : sa taille, plus son début, son milieu et sa fin. Lire les 14 Go
+    en entier prendrait plusieurs minutes, et deux sons différents ne se confondent pas ainsi."""
+    h, part = hashlib.sha1(str(size).encode()), 64 * 1024
+    with open(path, "rb") as f:
+        if size <= 3 * part:
+            h.update(f.read())
+        else:
+            for pos in (0, (size - part) // 2, size - part):
+                f.seek(pos)
+                h.update(f.read(part))
+    return h.hexdigest()[:20]
+
+
+def generated_packs() -> list:
+    """(entrée, dossier, metadata) des packs déjà générés."""
+    found = []
+    for entry in entries():
+        folder = DATA / f"{update.pack_slug(entry['title'])}_pack"
+        try:
+            found.append((entry, folder, json.loads((folder / "metadata.json").read_text())))
+        except (FileNotFoundError, ValueError):
+            continue
+    return found
+
+
+def card_plan(uid: str) -> Optional[dict]:
+    """Ce que doit contenir le pack sur la carte. Sons et images y sont nommés d'après leur
+    contenu, et nodes.json est réécrit avec ces noms."""
+    if lock_text():
+        raise Refused("Une mise à jour est en cours. Attends qu'elle soit finie, puis recommence.")
+    found = next((x for x in generated_packs() if x[2]["uuid"] == uid), None)
+    if not found:
+        return None
+    _, folder, md = found
+    stamp = (md["version"], (folder / "metadata.json").stat().st_mtime_ns)
+    with PLAN_LOCK:
+        if uid in _plans and _plans[uid]["stamp"] == stamp:
+            return _plans[uid]
+        paths = [(sub, p) for sub in ("audios", "images") for p in sorted((folder / sub).iterdir()) if not p.name.startswith(".")]
+
+        def describe(item):
+            size = item[1].stat().st_size
+            return size, fingerprint(item[1], size) + item[1].suffix.lower()
+        with ThreadPoolExecutor(12) as pool:
+            infos = list(pool.map(describe, paths))
+        names = {(sub, p.name): name for (sub, p), (_, name) in zip(paths, infos)}
+        nodes = json.loads((folder / "nodes.json").read_text())
+        used = set()
+        for stage in nodes["stages"].values():
+            for field, sub in (("audio", "audios"), ("image", "images")):
+                if stage.get(field):
+                    stage[field] = names[sub, stage[field]]
+                    used.add((sub, stage[field]))
+        files = {(sub, name): (p, size) for (sub, p), (size, name) in zip(paths, infos) if (sub, name) in used}
+        for name in ("title.mp3", "title.png", "cover.png"):
+            files["", name] = (folder / name, (folder / name).stat().st_size)
+        _plans[uid] = {"stamp": stamp, "files": files, "public": {
+            "version": int(md["version"]), "folder": update.telmi_dir_name(md),
+            "files": [{"dir": sub, "name": name, "size": size} for (sub, name), (_, size) in files.items()],
+            "nodes": json.dumps(nodes, ensure_ascii=False), "metadata": json.dumps(md, ensure_ascii=False, indent=2)}}
+        return _plans[uid]
+
+
+def card_file(uid: str, version: str, sub: str, name: str) -> Optional[Path]:
+    plan = _plans.get(uid) or card_plan(uid)
+    path, size = plan["files"].get(("" if sub == "racine" else sub, name), (None, 0)) if plan else (None, 0)
+    if not path:
+        return None
+    try:   # le pack a pu être refait depuis que la page a demandé la liste
+        same = str(plan["public"]["version"]) == version and path.stat().st_size == size and not lock_text() \
+            and (path.parent if sub == "racine" else path.parent.parent).joinpath("metadata.json").stat().st_mtime_ns == plan["stamp"][1]
+    except FileNotFoundError:
+        same = False
+    if not same:
+        raise Refused("Ce pack vient d'être mis à jour. Attends la fin de la mise à jour, recharge la page et recommence.")
+    return path
+
+
+def cards() -> dict:
+    path = DATA / CARDS
+    return json.loads(path.read_text()) if path.is_file() else {}
+
+
+def card_done(form: dict, packs: list) -> None:
+    uid, name = form.get("id", ""), form.get("name", "").strip()[:60]
+    if not re.fullmatch(r"[0-9a-f-]{36}", uid) or not name:
+        raise Refused("Carte non reconnue.")
+    versions = {m[1]: int(m[2]) for m in (re.fullmatch(r"([\w-]{1,64}):(\d{1,9})", x) for x in packs) if m}
+    with CONFIG_LOCK:
+        write_json(DATA / CARDS, {**cards(), uid: {"name": name, "last": datetime.now().isoformat(timespec="seconds"), "packs": versions}})
+
+
+def page_cards() -> bytes:
+    latest = {md["uuid"]: int(md["version"]) for _, _, md in generated_packs()}
+    rows = ""
+    for c in sorted(cards().values(), key=lambda c: c["name"].lower()):
+        late = sum(v < latest.get(uid, 0) for uid, v in c["packs"].items())
+        text = f"{plural(late, 'pack')} à copier" if late else "à jour"
+        rows += f'<li><span>{e(c["name"])}<br><small>{text}</small></span><span>{day(datetime.fromisoformat(c["last"]))}</span></li>'
+    known = f'<section><h2>Dernières copies</h2><ul class="rows">{rows}</ul></section>' if rows else ""
+    if lock_text():
+        return layout("Cartes", f"""<section class="narrow"><h1>Cartes</h1>
+<p class="notice">Une mise à jour est en cours. La copie sur une carte sera possible quand elle sera finie.</p></section>{known}""", "cartes", refresh=True)
+    return layout("Cartes", f"""<section class="narrow"><h1>Cartes</h1>
+<p>Éteins la boîte, mets sa carte SD dans l'ordinateur, puis choisis la carte dans la fenêtre qui s'ouvre. Seuls les fichiers nouveaux sont copiés.</p>
+<p><button type="button" id="pick" class="primary">Choisir la carte</button></p>
+<div id="card" hidden>
+<div class="stack"><label for="name">Nom de cette carte<input id="name" maxlength="60" autocomplete="off" placeholder="Le prénom de sa propriétaire"></label></div>
+<h2>Packs</h2><ul class="rows" id="packs"></ul>
+<p id="others"></p>
+</div>
+<p id="say" role="status"></p>
+<progress id="bar" hidden></progress>
+<div class="actions"><button type="button" id="copy" class="primary" disabled hidden>Copier</button>
+<button type="button" id="stop" hidden>Arrêter</button></div>
+</section>{known}<script src="/card.js" defer></script>""", "cartes")
+
+
 def thumbnail(uid: str) -> Optional[bytes]:
     entry = next((x for x in entries() + removed_entries() if x.get("uuid") == uid), None)
     if not entry:
@@ -850,6 +978,7 @@ def layout(title: str, body: str, tab: str = "", refresh: bool = False) -> bytes
     nav = "".join(f'<a href="{href}"{" aria-current=page" if tab == key else ""}>{label}</a>'
                   for key, href, label in (("packs", "/", "Packs"), ("journal", "/journal", "Mises à jour"),
                                            ("generiques", "/generiques", "Génériques"),
+                                           ("cartes", "/cartes", "Cartes"),
                                            ("ajouter", "/ajouter", "Ajouter")))
     return f"""<!DOCTYPE html>
 <html lang="fr"><head><meta charset="utf-8">
@@ -1386,7 +1515,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy",
                          "default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; "
-                         "media-src 'self'; form-action 'self'; "
+                         "media-src 'self'; connect-src 'self'; form-action 'self'; "
                          "base-uri 'none'; frame-ancestors 'none'")
         self.end_headers()
         if self.command != "HEAD":
@@ -1479,6 +1608,20 @@ class Handler(BaseHTTPRequestHandler):
         elif parts[0] == "audio" and len(parts) == 4:
             if found := find_episode(*parts[1:]):
                 return self.send_audio(found[1])
+        elif parts == ["cartes"]:
+            page = page_cards()
+        elif parts == ["cartes.json"]:
+            packs = [{"uuid": md["uuid"], "title": entry["title"], "version": int(md["version"]),
+                      "folder": update.telmi_dir_name(md)} for entry, _, md in generated_packs()]
+            return self.reply(json.dumps({"packs": packs}).encode(), ctype="application/json")
+        elif parts[0] in ("carte-pack", "carte-fichier"):
+            try:
+                if len(parts) == 2 and (plan := card_plan(parts[1])):
+                    return self.reply(json.dumps(plan["public"]).encode(), ctype="application/json")
+                if len(parts) == 5 and (path := card_file(*parts[1:])):
+                    return self.send_audio(path, "application/octet-stream")
+            except Refused as err:   # lu par card.js, pas par une personne
+                return self.reply(str(err).encode(), 409, "text/plain; charset=utf-8")
         elif parts == ["generiques"]:
             page = page_intros()
         elif parts[0] == "extrait" and len(parts) == 2:
@@ -1598,6 +1741,9 @@ class Handler(BaseHTTPRequestHandler):
         if len(parts) == 3 and parts[0] == "section-supprimer" and parts[2].isdigit():
             change_sections(parts[1], form.get("state", ""), lambda entry, cache: without_section(entry, int(parts[2]), cache))
             return self.redirect(f"/sections/{parts[1]}")
+        if path == "/carte-faite":
+            card_done(form, fields.get("pack", []))
+            return self.reply(b"ok", ctype="text/plain")
         if path == "/remettre-episode":
             if not form.get("section", "").isdigit():
                 raise Refused("Cette section n'existe pas.")

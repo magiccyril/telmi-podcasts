@@ -107,6 +107,18 @@ Coupes automatiques et ponctuelles **validées à l'écoute le 2026-10-18**, sur
 
 Lu dans le code de Telmi Sync (`StoryTransfer.js`, `Helpers/Stories.js`) : le transfert vers la console n'est qu'une copie du dossier décompressé du pack dans `<carte>/Stories/<catégorie>_<âge>_<titre>_<uuid>` (`generateDirNameStory` : accents retirés, caractères hors `[a-zA-Z0-9-.]` → espace, 32 caractères max par morceau). Telmi Sync renomme à ce format les dossiers qu'il trouve sur la carte. `install_packs` reproduit ce nom (`telmi_dir_name`). Il copie via un dossier temporaire avec `shutil.copyfile`, pour éviter les fichiers `._` de macOS, puis supprime les dossiers de même UUID. Côté carte, un même UUID et un même titre donnent donc bien un **remplacement**, pas un doublon. Ce n'est pas encore vérifié sur la console elle-même.
 
+### Copie depuis le backoffice — page « Cartes »
+
+Le navigateur fait la copie (`card.js`, File System Access API : Chrome et Edge seulement, en https ou sur localhost). `web.py` ne voit jamais la carte ; il dit quoi copier (`/cartes.json`, `/carte-pack/<uuid>`) et sert les fichiers (`/carte-fichier/<uuid>/<version>/<dossier>/<nom>`).
+
+- **Noms tirés du contenu.** Sur la carte, les sons et images d'un pack s'appellent `<empreinte>.mp3` / `.png`, et `card_plan` réécrit `nodes.json` avec ces noms (Telmi OS accepte n'importe quel nom : lu dans `stories_reader.h`). Un nouvel épisode décale tous les `epN.mp3` du pack généré, mais pas les noms sur la carte : on ne copie que lui. L'empreinte (`fingerprint`) porte sur la taille et trois morceaux de 64 Ko, pas sur le fichier entier.
+- **Ordre d'écriture** : sons et images absents, `title.*` et `cover.png`, `nodes.json`, suppression des fichiers que le menu ne cite plus, suppression des autres dossiers de même uuid, puis `metadata.json`. La version n'est donc à jour que si tout est là. ⚠️ Telmi OS liste **tous** les dossiers de `Stories/`, même cachés : pas de dossier temporaire à cet endroit. Un nouveau pack à moitié copié apparaît dans le menu sans marcher.
+- **Compatible avec `--install`** : même nom de dossier et même règle de version. Après l'un, l'autre voit la carte à jour. `--install` recopie toujours un pack entier.
+- La carte porte `.telmi-podcasts.json` à sa racine (identifiant, nom, packs décochés). `.cartes.json`, dans les données, garde la date et les versions de la dernière copie.
+- Rien n'est servi pendant une mise à jour ni si le pack a été refait depuis la demande : réponse 409, dont le texte est affiché tel quel.
+- La session Authelia dure 1 h au plus : au-delà, la page demande de se reconnecter et la copie reprend.
+- La CSP a besoin de `connect-src 'self'` pour les `fetch` de `card.js`.
+
 ## Génération d'un pack — generate_pack.py
 
 `generate_pack.py` — prend un dossier de MP3 en entrée et produit un pack Telmi complet (dossier + ZIP).

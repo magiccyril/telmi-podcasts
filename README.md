@@ -136,7 +136,7 @@ Un verrou (`.update.lock` dans le dossier de données) empêche le Mac et Harbou
 
 ### Backoffice
 
-`web.py` sert une page web sur Harbour (`https://telmi.18ruedivona.fr`, derrière Authelia) : packs et épisodes, résultat des mises à jour, coupe des pubs non reconnues (à l'écoute, annulable), génériques, rangement et exclusion d'un épisode, gestion des sections d'un pack, ajout ou retrait d'un podcast, mise à jour à la demande. Retirer un podcast arrête son suivi sans effacer ses fichiers, et on peut le remettre. Pour l'essayer sur le Mac : `python3 web.py --data <dossier>`, puis <http://127.0.0.1:8080>.
+`web.py` sert une page web sur Harbour (`https://telmi.18ruedivona.fr`, derrière Authelia) : packs et épisodes, résultat des mises à jour, coupe des pubs non reconnues (à l'écoute, annulable), génériques, rangement et exclusion d'un épisode, gestion des sections d'un pack, copie sur les cartes SD, ajout ou retrait d'un podcast, mise à jour à la demande. Retirer un podcast arrête son suivi sans effacer ses fichiers, et on peut le remettre. Pour l'essayer sur le Mac : `python3 web.py --data <dossier>`, puis <http://127.0.0.1:8080>.
 
 ### Ajouter un podcast
 
@@ -160,7 +160,18 @@ Les 5 secondes de générique sont enregistrées dans `intros/` et déclarées d
 
 ### Synchroniser une Miyoo (carte SD)
 
-À faire depuis le Mac, une carte à la fois. Harbour prépare les packs chaque nuit ; il ne reste que la copie.
+Harbour prépare les packs chaque nuit ; il ne reste que la copie, une carte à la fois.
+
+**Avec le backoffice** (Chrome ou Edge, sur un ordinateur) :
+
+1. Éteindre la console, mettre sa carte SD dans l'ordinateur. Avant la toute première copie, sauvegarder la carte (étape 2 ci-dessous).
+2. Page « Cartes » → « Choisir la carte », désigner la carte elle-même (pas un dossier dedans) et accepter la modification.
+3. Donner un nom à la carte la première fois, décocher les packs dont on ne veut pas dessus (la carte s'en souvient), puis « Copier ».
+4. Garder l'onglet ouvert jusqu'à « C'est fait », puis éjecter la carte depuis le Finder.
+
+Seuls les fichiers nouveaux sont copiés. Une copie interrompue reprend où elle en était : choisir la carte à nouveau et relancer. Les histoires qui ne viennent pas de ce projet ne sont pas touchées, et un pack retiré du backoffice reste sur la carte.
+
+**Avec le Terminal**, depuis le Mac :
 
 1. **Préparer** : éteindre la console, mettre sa carte SD dans le Mac, et vérifier que le partage du NAS est monté (Finder → ⌘K → `smb://192.168.81.12/Media`).
 2. **Sauvegarder la carte** avant la première synchronisation, puis après chaque ajout de packs par Telmi Sync, et avant de toucher à Telmi OS. Les packs Lunii convertis n'existent que sur les cartes et dans ces copies. Un dossier par carte, sur le NAS :
