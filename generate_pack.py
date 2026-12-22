@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -99,6 +100,22 @@ def extract_title(mp3_path: Path) -> str:
     except Exception:
         pass
     return mp3_path.stem
+
+
+def short_title(title: str, cut: Optional[list] = None) -> str:
+    """Titre écrit et lu par la boîte : sans les textes de `cut` (casse et apostrophes ignorées),
+    ni les émojis, que la police n'a pas et que la voix ne sait pas lire."""
+    out = title
+    for text in cut or []:
+        words = [re.sub(r"['’]", "['’]", re.escape(w)) for w in text.split()]
+        if words:
+            out = re.sub(r"\s+".join(words), " ", out, flags=re.IGNORECASE)
+    out = "".join(c for c in out if not (ord(c) > 0x2190 and unicodedata.category(c) in ("So", "Sk"))   # garde « ° »
+                  and c not in "\u200d\ufe0f\u20e3")
+    out = re.sub(r"\s+", " ", out)
+    if cut and out.strip() != re.sub(r"\s+", " ", title).strip():
+        out = re.sub(r"^[\s\-–—:,|·]+|[\s\-–—:,|·]+$", "", out)
+    return out.strip() or title
 
 
 def strip_section_prefix(title: str, section_title: str) -> str:
@@ -278,12 +295,13 @@ def pack_slug(pack_title: str) -> str:
 
 
 def build_pack(input_dir: Path, pack_title: str, menu_question: str,
-               pack_uuid: Optional[str] = None, version: int = 1) -> Path:
+               pack_uuid: Optional[str] = None, version: int = 1,
+               cover: Optional[Path] = None, title_cut: Optional[list] = None) -> Path:
     """Génère <titre>_pack/ et <titre>.zip à côté de input_dir et renvoie le chemin du ZIP.
     Garder le même `pack_uuid` d'une génération à l'autre identifie le pack comme une mise à
     jour du précédent (avec `version` incrémentée) plutôt que comme un nouveau pack."""
     return _build([(pack_title, input_dir)], False, input_dir.parent, pack_title, menu_question,
-                  pack_uuid, version)
+                  pack_uuid, version, cover=cover, title_cut=title_cut)
 
 
 LATEST_TITLE = "Nouveautés"
@@ -291,18 +309,19 @@ LATEST_TITLE = "Nouveautés"
 
 def build_grouped_pack(sections: list, out_base: Path, pack_title: str, menu_question: str,
                        pack_uuid: Optional[str] = None, version: int = 1, latest: int = 0,
-                       cover: Optional[Path] = None) -> Path:
+                       cover: Optional[Path] = None, title_cut: Optional[list] = None) -> Path:
     """Comme build_pack, mais regroupe plusieurs dossiers de MP3 dans un même pack : on choisit
     d'abord la section, puis l'épisode. `sections` est une liste de (titre, dossier), dans l'ordre
     du menu. Le pack et le ZIP sont créés dans out_base. Avec `latest` > 0, une section
     « Nouveautés » en tête du menu reprend les `latest` épisodes les plus récents, toutes sections
     confondues (sans dupliquer leurs fichiers). `cover` : image du pack, sinon celle de la première
     section."""
-    return _build(sections, True, out_base, pack_title, menu_question, pack_uuid, version, latest, cover)
+    return _build(sections, True, out_base, pack_title, menu_question, pack_uuid, version, latest, cover, title_cut)
 
 
 def _build(sections: list, grouped: bool, out_base: Path, pack_title: str, menu_question: str,
-           pack_uuid: Optional[str], version: int, latest: int = 0, cover: Optional[Path] = None) -> Path:
+           pack_uuid: Optional[str], version: int, latest: int = 0, cover: Optional[Path] = None,
+           title_cut: Optional[list] = None) -> Path:
     # Extraction des métadonnées
     section_episodes = []
     for section_title, input_dir in sections:
@@ -314,6 +333,7 @@ def _build(sections: list, grouped: bool, out_base: Path, pack_title: str, menu_
             title = extract_title(f)
             if grouped:
                 title = strip_section_prefix(title, section_title)
+            title = short_title(title, title_cut)
             episodes.append({"path": f, "title": title, "cover": extract_cover(f), "date": extract_date(f)})
         section_episodes.append(episodes)
 

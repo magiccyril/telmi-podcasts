@@ -29,6 +29,8 @@ Format d'une entrée de podcasts.json :
   manual      (sur une section) aucun mot-clé : seulement les épisodes choisis à la main
   added_titles, moved_titles, excluded_titles   (posés par le backoffice) choix par épisode,
               qui passent avant include / exclude
+  title_cut   textes à retirer des titres d'épisodes, à l'écran et à la voix
+  cover       "podcast" : pochette officielle, pour un pack simple qui écarte des épisodes
   look        présentation du pack à sa dernière génération (generate_pack.LOOK)
   rebuild     (posé par le backoffice) refaire le pack même sans nouvel épisode
   uuid        identifiant fixe du pack : Telmi le reconnaît d'une génération à l'autre
@@ -162,11 +164,16 @@ COVERS = ".couvertures"   # images officielles des podcasts découpés en sectio
 
 
 def show_cover(entry: dict, cache: dict, data: Path) -> Optional[Path]:
-    """L'image officielle du podcast, pour un pack dont toutes les sections en viennent. Sinon le
-    pack prendrait celle de sa première section, donc d'un épisode ou d'une saison. Téléchargée
-    une seule fois : supprimer le fichier pour la rafraîchir."""
-    sections = entry["sections"]
-    if len(sections) < 2 or len({source_key(s) for s in sections}) != 1:
+    """L'image officielle du podcast, pour un pack dont toutes les sections en viennent, ou un pack
+    simple qui la demande (`"cover": "podcast"`). Sinon le pack prendrait celle de sa première
+    section, donc d'un épisode ou d'une saison. Téléchargée une seule fois : supprimer le fichier
+    pour la rafraîchir."""
+    sections = entry.get("sections")
+    if sections is None:
+        if entry.get("cover") != "podcast":
+            return None
+        sections = [entry]
+    elif len(sections) < 2 or len({source_key(s) for s in sections}) != 1:
         return None
     path = data / COVERS / f"{entry['uuid']}.img"
     if not path.is_file():
@@ -640,10 +647,12 @@ def run(args) -> None:
             if sections:
                 build_grouped_pack([(t, d.resolve()) for t, d, _ in synced], args.data.resolve(),
                                    title, question, pack_uuid=entry["uuid"], version=version,
-                                   latest=entry.get("latest", 0), cover=show_cover(entry, cache, args.data))
+                                   latest=entry.get("latest", 0), cover=show_cover(entry, cache, args.data),
+                                   title_cut=entry.get("title_cut"))
             else:
                 build_pack(synced[0][1].resolve(), title, question,
-                           pack_uuid=entry["uuid"], version=version)
+                           pack_uuid=entry["uuid"], version=version,
+                           cover=show_cover(entry, cache, args.data), title_cut=entry.get("title_cut"))
         except Exception as e:
             print(f"  Erreur de génération : {e}")
             failed.append(title)

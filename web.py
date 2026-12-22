@@ -25,7 +25,9 @@ import sys
 import threading
 import time
 import traceback
+import urllib.request
 import uuid
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -39,10 +41,10 @@ from PIL import Image
 
 import update
 from download_podcast import (
-    filter_episodes, get_show_id, match_key, normalize, radiofrance_episodes, rss_episodes,
+    filter_episodes, get_show_id, match_key, normalize,
     safe_folder_name, search_shows, title_key,
 )
-from generate_pack import extract_date, extract_title, pack_slug
+from generate_pack import extract_date, extract_title, pack_slug, short_title
 from intro import SUITE_SECONDS, cut_manually, mark_no_ad, ref_id, save_reference, suite_path
 
 DATA = update.DEFAULT_DATA
@@ -289,27 +291,52 @@ def words(text: str) -> list:
 
 
 def read_source(params: dict):
-    """(source, titre du podcast, épisodes) d'après les paramètres `radiofrance` ou `rss`."""
-    try:
-        if params.get("radiofrance"):
-            show = params["radiofrance"]
-            if not re.fullmatch(r"[0-9a-f-]{36}", show):
-                raise Refused("Identifiant Radio France invalide.")
-            title, _, eps = radiofrance_episodes(show, params.get("nom", ""))
-            return {"radiofrance": show}, title, eps
-        url = params.get("rss", "")
+    """(source, titre du podcast, image, épisodes) d'après les paramètres `radiofrance` ou `rss`."""
+    if params.get("radiofrance"):
+        if not re.fullmatch(r"[0-9a-f-]{36}", params["radiofrance"]):
+            raise Refused("Identifiant Radio France invalide.")
+        source = {"radiofrance": params["radiofrance"]}
+    else:
+        source = {"rss": params.get("rss", "").strip()}
         # urllib sait aussi lire file:// : n'accepter que le web
-        if urlsplit(url).scheme not in ("http", "https"):
+        if urlsplit(source["rss"]).scheme not in ("http", "https"):
             raise Refused("Il faut une adresse qui commence par http:// ou https://.")
-        title, _, eps = rss_episodes(url)
-        return {"rss": url}, title, eps
-    except Refused:
-        raise
-    except (Exception, SystemExit) as err:
-        raise Refused(f"Impossible de lire ce podcast : {err}")
+    title, image, eps = next(iter(feeds({"title": params.get("nom", ""), **source}).values()))
+    return source, title, image, eps
 
 
-def add_entry(source: dict, title: str, include: list, exclude: list) -> dict:
+def apple_feed(url: str) -> dict:
+    """Le flux RSS d'un podcast, d'après son lien Apple Podcasts."""
+    m = re.search(r"/id(\d+)", urlsplit(url).path)
+    if not m:
+        raise Refused("Ce lien Apple Podcasts ne désigne pas un podcast. Copie celui de sa page.")
+    country = re.match(r"/([a-z]{2})/", urlsplit(url).path)
+    query = urlencode({"id": m[1], "country": country[1] if country else "fr"})
+    try:
+        with urllib.request.urlopen(f"https://itunes.apple.com/lookup?{query}", timeout=20) as resp:
+            found = json.load(resp)["results"]
+    except Exception as err:
+        raise Refused(f"Apple Podcasts ne répond pas : {err}")
+    if not found or not found[0].get("feedUrl"):
+        raise Refused("Apple Podcasts ne donne pas l'adresse de ce podcast. Cherche son flux RSS sur le site de l'émission.")
+    return {"rss": found[0]["feedUrl"]}
+
+
+def cut_words(form: dict) -> list:
+    return [" ".join(form["cut"].split())] if form.get("cut", "").strip() else []
+
+
+def common_ending(titles: list) -> str:
+    """La fin que partagent presque tous les titres (« … - Opération À Toute Vapeur »), ou rien."""
+    ends = Counter()
+    for t in titles:
+        parts = t.split()
+        ends.update({" ".join(parts[i:]) for i in range(1, len(parts))})
+    often = [end for end, n in ends.items() if n >= max(3, .8 * len(titles)) and len(end) >= 8]
+    return max(often, key=len, default="").strip(" -–—:,|·")
+
+
+def add_entry(source: dict, title: str, include: list, exclude: list, cover: str = "podcast", cut: Optional[list] = None) -> dict:
     title = title.strip()
     if not normalize(title).strip() or not safe_folder_name(title).strip(". "):
         raise Refused("Il faut un titre.")
@@ -318,6 +345,10 @@ def add_entry(source: dict, title: str, include: list, exclude: list) -> dict:
         entry["include"] = include
     if exclude:
         entry["exclude"] = exclude
+    if cover == "podcast":
+        entry["cover"] = "podcast"
+    if cut:
+        entry["title_cut"] = cut
     entry.update(uuid=str(uuid.uuid4()), version=0)
     with CONFIG_LOCK:
         current = entries()
@@ -977,7 +1008,6 @@ def plural(n: int, word: str) -> str:
 def layout(title: str, body: str, tab: str = "", refresh: bool = False) -> bytes:
     nav = "".join(f'<a href="{href}"{" aria-current=page" if tab == key else ""}>{label}</a>'
                   for key, href, label in (("packs", "/", "Packs"), ("journal", "/journal", "Mises à jour"),
-                                           ("generiques", "/generiques", "Génériques"),
                                            ("cartes", "/cartes", "Cartes"),
                                            ("ajouter", "/ajouter", "Ajouter")))
     return f"""<!DOCTYPE html>
@@ -1060,12 +1090,13 @@ def page_pack(uid: str) -> Optional[bytes]:
     entry = next((x for x in entries() if x.get("uuid") == uid), None)
     if not entry:
         return None
-    blocks, total = [], 0
+    blocks, total, all_infos = [], 0, []
     with ThreadPoolExecutor(12) as pool:
         for n_src, src in enumerate(sources(entry)):
             files = mp3s(src)
             infos = list(pool.map(mp3_info, files))
             total += len(infos)
+            all_infos += infos
             todo = set(unsorted(src, files, infos))
             rows = "".join(
                 f'<li><span><a href="/episode/{episode_url(uid, n_src, f)}">{e(i["title"])}</a>'
@@ -1096,7 +1127,7 @@ def page_pack(uid: str) -> Optional[bytes]:
             f'Le pack sera refait à la prochaine mise à jour, ou tout de suite avec « Mettre à jour ce pack ».</p>'
             if n_edit and not busy else "")
     if entry.get("rebuild") and not n_edit and not busy:
-        note = ('<p class="notice">Des épisodes ont été rangés, exclus ou remis. Le pack sera refait à la prochaine '
+        note = ('<p class="notice">Ce pack a été modifié. Il sera refait à la prochaine '
                 'mise à jour, ou tout de suite avec « Mettre à jour ce pack ».</p>')
     gone = "".join(
         f'<li><span>{e(t)}</span>'
@@ -1107,10 +1138,11 @@ def page_pack(uid: str) -> Optional[bytes]:
     actions = "" if busy else (
         button("/lancer", "Mettre à jour ce pack", {"uuid": uid}, "primary")
         + f'<a class="button" href="/sections/{uid}">Sections</a>'
+        + f'<a class="button" href="/titres/{uid}">Titres et pochette</a>'
         + f'<a class="button" href="/retirer/{uid}">Retirer</a>')
     body = (f'<section class="pack-head"><img src="/cover/{uid}" alt=""><div><h1>{e(entry["title"])}</h1>'
             f'<p>{plural(total, "épisode")}, version {entry.get("version", 0)}, source : {e(", ".join(origin))}</p>'
-            f'<div class="actions">{actions}</div></div></section>{note}<section>{"".join(blocks)}</section>')
+            f'<div class="actions">{actions}</div></div></section>{note}<section>{"".join(blocks)}</section>{intro_block(entry, all_infos)}')
     return layout(entry["title"], body, "packs")
 
 
@@ -1211,6 +1243,7 @@ def page_sections(uid: str) -> Optional[bytes]:
         how += f", et {plural(extra, 'épisode')} à la main" if extra else ""
         rows += (f'<li><span><a href="/section/{uid}/{i}">{e(s["title"])}</a><br><small>{e(how[:160])}{"…" if len(how) > 160 else ""}</small></span>'
                  f'<span>{plural(len(sel), "épisode")}</span></li>')
+    start = "" if entry.get("version") or lock_text() else button("/lancer", "Télécharger ce pack", {"uuid": uid})
     spare = spare_episodes(entry, cache, chosen)
     left = ""
     if spare:
@@ -1218,7 +1251,7 @@ def page_sections(uid: str) -> Optional[bytes]:
         left = (f'<h2>{plural(len(spare), "épisode")} dans aucune section</h2><p>Ils ne sont pas téléchargés. Voici les plus récents. '
                 f'Pour en prendre, ajoute une section ou modifie celle qui leur convient.</p><ul class="rows">{items}</ul>')
     return layout("Sections", f"""<section class="narrow"><p><a href="/pack/{uid}">{e(entry["title"])}</a></p><h1>Sections</h1>{busy}
-<ol class="rows">{rows}</ol><div class="actions"><a class="button primary" href="{new}">Ajouter une section</a></div>{left}</section>""", "packs")
+<ol class="rows">{rows}</ol><div class="actions"><a class="button primary" href="{new}">Ajouter une section</a>{start}</div>{left}</section>""", "packs")
 
 
 def is_theme(source: dict) -> bool:
@@ -1418,37 +1451,31 @@ def intro_name(path: Path) -> str:
     return f"{m[1]}, ajouté {day(datetime.strptime(m[2], '%Y-%m-%d %H%M%S'))}" if m else path.stem
 
 
-def page_intros() -> bytes:
-    blocks = []
-    with ThreadPoolExecutor(12) as pool:
-        for entry in entries():
-            srcs = [s for s in sources(entry) if s.get("intro")]
-            if not srcs:
-                continue
-            files = [f for s in srcs for f in mp3s(s)]
-            marks = [i["mark"] for i in pool.map(mp3_info, files)]
-            missed = sum("introuvable" in m for m in marks)
-            rows = ""
-            for ref in dict.fromkeys(r for s in srcs for r in update.intro_refs(s)):
-                path = DATA / ref
-                if path.is_file():
-                    rid = ref_id(path)
-                    n = sum(m.startswith(rid) and "introuvable" not in m for m in marks)
-                    player = f'<audio controls preload="none" src="/extrait/{quote(path.name)}"></audio>'
-                    text = f"{plural(n, 'épisode')} reconnu{'s' * (n > 1)}"
-                else:
-                    player, text = "", "Fichier absent"
-                used = [s["title"] for s in srcs if ref in update.intro_refs(s)]
-                where = f", {'toutes les sections' if len(used) == len(sources(entry)) else e(', '.join(used))}" if entry.get("sections") else ""
-                rows += (f'<li class="intro"><div><strong>{e(intro_name(path))}</strong><p>{text}{where}</p>{player}</div>'
-                         f'<details><summary>Ne plus le chercher</summary><p>Les prochains épisodes ne seront plus coupés sur ce générique. Les épisodes déjà coupés ne changent pas.</p>'
-                         f'{button("/generique-retirer", "Confirmer", {"uuid": entry["uuid"], "ref": ref})}</details></li>')
-            warn = (f'<p><a href="/pack/{entry["uuid"]}">{plural(missed, "épisode")} non reconnu{"s" * (missed > 1)}</a></p>' if missed
-                    else "<p>Aucun épisode non reconnu.</p>")
-            blocks.append(f'<section><h2>{e(entry["title"])}</h2>{warn}<ul class="rows">{rows}</ul></section>')
-    return layout("Génériques", f"""<section><h1>Génériques</h1>
-<p>Dans ces packs, tout ce qui précède le générique est coupé quand un épisode arrive. Pour en ajouter un, ouvre un épisode depuis la page de son pack. Il servira dès la mise à jour suivante.</p></section>
-{"".join(blocks) or "<p>Aucun générique enregistré.</p>"}""", "generiques")
+def intro_block(entry: dict, infos: list) -> str:
+    """« Pub du début », en bas de la page d'un pack : ses génériques, et comment en ajouter un."""
+    marks = [i["mark"] for i in infos]
+    rows = ""
+    for ref in dict.fromkeys(r for s in sources(entry) for r in update.intro_refs(s)):
+        path = DATA / ref
+        if path.is_file():
+            rid = ref_id(path)
+            n = sum(m.startswith(rid) and "introuvable" not in m for m in marks)
+            player = f'<audio controls preload="none" src="/extrait/{quote(path.name)}"></audio>'
+            text = f"{plural(n, 'épisode')} reconnu{'s' * (n > 1)}"
+        else:
+            player, text = "", "Fichier absent"
+        used = [s["title"] for s in sources(entry) if ref in update.intro_refs(s)]
+        where = f", {'toutes les sections' if len(used) == len(sources(entry)) else e(', '.join(used))}" if entry.get("sections") else ""
+        remove = "" if lock_text() else (
+            f'<details><summary>Ne plus le chercher</summary><p>Les prochains épisodes ne seront plus coupés sur ce générique. Les épisodes déjà coupés ne changent pas.</p>'
+            f'{button("/generique-retirer", "Confirmer", {"uuid": entry["uuid"], "ref": ref})}</details>')
+        rows += (f'<li class="intro"><div><strong>{e(intro_name(path))}</strong><p>{text}{where}</p>{player}</div>{remove}</li>')
+    how = "ouvre un épisode, repère le début du générique, puis choisis « C'est un générique qui revient dans d'autres épisodes ? »."
+    if rows:
+        return (f'<section id="pub"><h2>Pub du début</h2><p>Tout ce qui précède ces génériques est coupé quand un épisode arrive. '
+                f'Pour en ajouter un, {how}</p><ul class="rows">{rows}</ul></section>')
+    return (f'<section id="pub"><details><summary>Ce podcast commence par une pub ?</summary><p>Enregistre son générique : ce qui le précède '
+            f'sera coupé dans tous les épisodes. Pour ça, {how}</p></details></section>')
 
 
 def page_search(query: str) -> bytes:
@@ -1462,22 +1489,74 @@ def page_search(query: str) -> bytes:
             f'<li><a href="/ajouter/apercu?{e(urlencode({"radiofrance": r["id"], "nom": html.unescape(r["title"])}))}">'
             f'{e(html.unescape(r["title"]))}</a><span>{e(r["station"])}</span></li>' for r in found)
         results = (f'<ul class="rows">{rows}</ul>' if rows else
-                   "<p>Aucun podcast Radio France ne correspond. Pour un autre podcast, colle l'adresse de son flux RSS.</p>")
+                   "<p>Aucun podcast Radio France ne correspond. Pour un autre podcast, colle son lien Apple Podcasts ou l'adresse de son flux RSS.</p>")
     return layout("Ajouter", f"""<section class="narrow"><h1>Ajouter un podcast</h1>
-<form action="/ajouter" class="stack"><label for="q">Nom d'un podcast Radio France, ou adresse d'un flux RSS</label>
+<form action="/ajouter" class="stack"><label for="q">Nom d'un podcast Radio France, lien Apple Podcasts ou adresse d'un flux RSS</label>
 <div class="line"><input id="q" name="q" value="{e(query)}" required autofocus><button class="primary">Chercher</button></div></form>
 {results}</section>""", "ajouter")
 
 
+_thumbnails: dict = {}
+
+
+def remote_thumbnail(url: Optional[str]) -> Optional[bytes]:
+    if not url or urlsplit(url).scheme not in ("http", "https"):
+        return None
+    if url not in _thumbnails:
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=20) as resp:
+                img = Image.open(io.BytesIO(resp.read(20_000_000))).convert("RGB")
+        except Exception:
+            return None
+        img.thumbnail((240, 240))
+        out = io.BytesIO()
+        img.save(out, "JPEG", quality=82)
+        if len(_thumbnails) > 50:
+            _thumbnails.clear()
+        _thumbnails[url] = out.getvalue()
+    return _thumbnails[url]
+
+
+def cover_choice(source: dict, image: Optional[str], kept: list, chosen: str) -> str:
+    """Pochette du podcast, ou de l'épisode le plus récent si elle est différente."""
+    show = urlencode(source)
+    one = f'<img src="/pochette?{show}" alt="Pochette du podcast" width="120" height="120">'
+    last = kept[0]["image_url"] if kept else None
+    if not last or last == image or remote_thumbnail(last) in (None, remote_thumbnail(image)):
+        return f'<div class="covers"><div>{one}</div></div><input type="hidden" name="cover" value="podcast">'
+    other = f'<img src="/pochette?{show}&amp;{urlencode({"episode": episode_id(title_key(kept[0]["title"]))})}" alt="" width="120" height="120">'
+    def option(value, img, text):
+        return f'<label><input type="radio" name="cover" value="{value}"{" checked" if chosen == value else ""}>{img}<span>{text}</span></label>'
+    return (f'<fieldset class="covers"><legend>Pochette du pack</legend>{option("podcast", one, "Celle du podcast")}'
+            f'{option("episode", other, "Celle du dernier épisode")}</fieldset>')
+
+
+def cut_field(cut: str) -> str:
+    return (f'<label>Texte à retirer des titres (facultatif)<input name="cut" value="{e(cut)}">'
+            f'<span>Il ne sera ni lu ni affiché par la boîte.</span></label>')
+
+
+def feed_cover(params: dict) -> Optional[bytes]:
+    """La pochette d'un podcast pas encore ajouté : le navigateur ne charge que nos images."""
+    _, _, url, eps = read_source(params)
+    if params.get("episode"):
+        url = next((x["image_url"] for x in eps if episode_id(title_key(x["title"])) == params["episode"]), None)
+    return remote_thumbnail(url)
+
+
 def page_preview(params: dict, error: str = "") -> bytes:
-    source, show, eps = read_source(params)
+    source, show, image, eps = read_source(params)
     show = html.unescape(show)
     include, exclude = words(params.get("include", "")), words(params.get("exclude", ""))
-    kept = filter_episodes(eps, include, exclude)
+    # Une rediffusion au même titre n'est gardée qu'une fois
+    kept = list({title_key(x["title"]): x for x in reversed(filter_episodes(eps, include, exclude))}.values())[::-1]
     same = [x["title"] for x in entries() if any(s.get(k) == v for s in sources(x) for k, v in source.items())]
     key, value = next(iter(source.items()))
+    # Premier affichage : on propose la fin commune à tous les titres
+    cut = params["cut"] if "cut" in params else "" if "title" in params else common_ending([x["title"] for x in kept])
+    cover = params.get("cover") or ("episode" if include else "podcast")
     warn = f'<p class="notice">Cette source alimente déjà {e(", ".join(same))}. Filtre les épisodes pour ne pas les avoir en double.</p>' if same else ""
-    rows = "".join(f'<li><span>{e(x["title"])}</span><time>{e(short_date(datetime.fromtimestamp(x["timestamp"]).strftime("%Y-%m-%d")))}</time></li>'
+    rows = "".join(f'<li><span>{e(short_title(x["title"], [cut]))}</span><time>{e(short_date(datetime.fromtimestamp(x["timestamp"]).strftime("%Y-%m-%d")))}</time></li>'
                    for x in kept[:200])
     more = f"<p>Et {len(kept) - 200} autres.</p>" if len(kept) > 200 else ""
     return layout("Ajouter", f"""<section class="narrow"><h1>{e(show or 'Nouveau podcast')}</h1>
@@ -1485,12 +1564,60 @@ def page_preview(params: dict, error: str = "") -> bytes:
 <form method="post" action="/ajouter" class="stack">
 <input type="hidden" name="{key}" value="{e(value)}"><input type="hidden" name="nom" value="{e(show)}">
 <label>Titre du pack, lu à voix haute par la boîte<input name="title" value="{e(params.get('title') or show)}" required></label>
+{cover_choice(source, image, kept, cover)}
 <label>Garder seulement les titres contenant (facultatif, mots séparés par des virgules)<input name="include" value="{e(', '.join(include))}"></label>
 <label>Écarter les titres contenant (facultatif)<input name="exclude" value="{e(', '.join(exclude))}" placeholder="bande-annonce"></label>
-<label class="check"><input type="checkbox" name="now" value="1" checked> Télécharger tout de suite</label>
-<div class="actions"><button class="primary">Ajouter le pack</button>
-<button formmethod="get" formaction="/ajouter/apercu" formnovalidate>Tester les filtres</button></div></form>
+{cut_field(cut)}
+<div class="actions"><button formmethod="get" formaction="/ajouter/apercu" formnovalidate>Mettre à jour la liste</button></div>
+<div class="actions"><button class="primary" name="go" value="now">Ajouter et télécharger</button>
+<button name="go" value="sections">Ajouter et découper en sections</button></div></form>
 <h2>{plural(len(kept), 'épisode')} sur {len(eps)}</h2><ol class="rows">{rows}</ol>{more}</section>""", "ajouter")
+
+
+def page_titles(uid: str) -> Optional[bytes]:
+    """Réglages d'un pack déjà ajouté : texte à retirer des titres, et pochette."""
+    entry = next((x for x in entries() if x.get("uuid") == uid), None)
+    if not entry:
+        return None
+    cache = feeds(entry)
+    kept = [x for s, chosen in zip(sources(entry), selection(entry, cache))
+            for x in update.fetch(s, cache)[2] if title_key(x["title"]) in set(chosen)]
+    cut = ", ".join(entry.get("title_cut", []))
+    found = common_ending([x["title"] for x in kept]) if not cut else ""
+    hint = f"<p>Presque tous les titres finissent par « {e(found)} ».</p>" if found else ""
+    cover = ""
+    if not entry.get("sections"):
+        source = {k: entry[k] for k in ("radiofrance", "rss") if k in entry}
+        kept.sort(key=lambda x: x["timestamp"], reverse=True)
+        cover = cover_choice(source, next(iter(cache.values()))[1], kept, entry.get("cover") or "episode")
+    busy = lock_text()
+    end = ('<p class="notice">Une mise à jour est en cours : tu pourras enregistrer quand elle sera finie.</p>' if busy
+           else '<div class="actions"><button class="primary">Enregistrer</button></div>')
+    return layout("Titres et pochette", f"""<section class="narrow"><p><a href="/pack/{uid}">{e(entry["title"])}</a></p>
+<h1>Titres et pochette</h1><form method="post" action="/titres/{uid}" class="stack">{hint}{cut_field(cut)}{cover}{end}</form></section>""", "packs")
+
+
+def save_titles(uid: str, cut: list, cover: str) -> None:
+    try:
+        with update.UpdateLock(DATA), CONFIG_LOCK:
+            current = entries()
+            entry = next((x for x in current if x.get("uuid") == uid), None)
+            if not entry:
+                raise Refused("Ce pack n'existe pas.")
+            before = copy.deepcopy(entry)
+            entry.pop("title_cut", None)
+            if cut:
+                entry["title_cut"] = cut
+            if not entry.get("sections"):
+                entry.pop("cover", None)
+                if cover == "podcast":
+                    entry["cover"] = "podcast"
+            if entry != before:
+                if entry.get("version"):
+                    entry["rebuild"] = True
+                write_json(update.CONFIG, current)
+    except SystemExit:
+        raise Refused("Une mise à jour est en cours. Réessaie quand elle sera finie.")
 
 
 def page_message(title: str, text: str) -> bytes:
@@ -1622,8 +1749,6 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_audio(path, "application/octet-stream")
             except Refused as err:   # lu par card.js, pas par une personne
                 return self.reply(str(err).encode(), 409, "text/plain; charset=utf-8")
-        elif parts == ["generiques"]:
-            page = page_intros()
         elif parts[0] == "extrait" and len(parts) == 2:
             if wav := intro_file(unquote(parts[1])):
                 return self.send_audio(wav, "audio/wav")
@@ -1646,6 +1771,11 @@ class Handler(BaseHTTPRequestHandler):
             page = page_search(q)
         elif parts == ["ajouter", "apercu"]:
             page = page_preview(params)
+        elif parts == ["pochette"]:
+            if img := feed_cover(params):
+                return self.reply(img, ctype="image/jpeg", cache="private, max-age=600")
+        elif parts[0] == "titres" and len(parts) == 2:
+            page = page_titles(parts[1])
         if page is None:
             return self.reply(page_message("Page introuvable", "Cette adresse ne mène à rien."), 404)
         self.reply(page)
@@ -1659,6 +1789,8 @@ class Handler(BaseHTTPRequestHandler):
             except (Exception, SystemExit) as err:
                 raise Refused(f"Podcast Radio France introuvable : {err}")
             return {"radiofrance": show_id, "nom": re.sub(r"<[^>]+>", "", title)}
+        if host == "podcasts.apple.com":
+            return apple_feed(url)
         return {"rss": url}
 
     @staticmethod
@@ -1711,7 +1843,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise Refused("Le début doit être un nombre de secondes.")
             if parts[0] == "generique":
                 add_intro(parts[1], int(parts[2]), found[1], start, bool(form.get("everywhere")))
-                return self.redirect("/generiques")
+                return self.redirect(f"/pack/{parts[1]}#pub")
             edit_episode(found[1], {"couper": "cut", "annuler": "undo", "sans-pub": "none"}[parts[0]], start)
             return self.redirect("/episode/" + "/".join(parts[1:]))
         if len(parts) == 4 and parts[0] in ("ranger", "laisser", "exclure"):
@@ -1751,7 +1883,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.redirect(f"/pack/{form['uuid']}")
         if path == "/generique-retirer":
             remove_intro(form.get("uuid", ""), form.get("ref", ""))
-            return self.redirect("/generiques")
+            return self.redirect(f"/pack/{form['uuid']}#pub")
+        if len(parts) == 2 and parts[0] == "titres":
+            save_titles(parts[1], cut_words(form), form.get("cover", ""))
+            return self.redirect(f"/pack/{parts[1]}")
         if path == "/retirer":
             move_entry(form.get("uuid", ""), restore=False)
             return self.redirect("/")
@@ -1759,15 +1894,17 @@ class Handler(BaseHTTPRequestHandler):
             entry = move_entry(form.get("uuid", ""), restore=True)
             return self.redirect(f"/pack/{entry['uuid']}")
         if path == "/ajouter":
-            source, _, eps = read_source(form)
+            source, _, _, eps = read_source(form)
             include, exclude = words(form.get("include", "")), words(form.get("exclude", ""))
             try:
                 if not filter_episodes(eps, include, exclude):
                     raise Refused("Aucun épisode ne passe ces filtres.")
-                entry = add_entry(source, form.get("title", ""), include, exclude)
+                entry = add_entry(source, form.get("title", ""), include, exclude, form.get("cover", ""), cut_words(form))
             except Refused as err:
                 return self.reply(page_preview(form, str(err)), 400)
-            if form.get("now") and not lock_text():
+            if form.get("go") == "sections":
+                return self.redirect(f"/section/{entry['uuid']}/nouvelle")
+            if not lock_text():
                 start_update(entry["title"])
                 time.sleep(1)
                 return self.redirect("/")

@@ -58,7 +58,7 @@ pre { overflow-x: auto; font-size: .8rem; background: var(--panel); border: 1px 
 .stack label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
 .stack .check { display: flex; gap: 8px; align-items: center; }
 .line { display: flex; gap: 10px; }
-input:not([type=checkbox]), select { font: inherit; width: 100%; padding: 9px 12px; border-radius: 8px; border: 1px solid var(--soft); background: var(--panel); color: var(--ink); }
+input:not([type=checkbox]):not([type=radio]), select { font: inherit; width: 100%; padding: 9px 12px; border-radius: 8px; border: 1px solid var(--soft); background: var(--panel); color: var(--ink); }
 .notice { background: var(--tag); color: var(--on-tag); padding: 10px 14px; border-radius: 8px; }
 nav { flex-wrap: wrap; }
 .rows li.intro { flex-wrap: wrap; padding: 14px 0; }
@@ -70,6 +70,11 @@ button:disabled { opacity: .5; cursor: default; }
 [hidden] { display: none !important; }
 .stack label span { color: var(--soft); }
 .pack-head + .notice { margin-top: 24px; }
+.covers { display: flex; flex-wrap: wrap; gap: 18px; border: 0; padding: 0; margin: 0; }
+.covers legend { padding: 0 0 8px; }
+.covers img { display: block; border-radius: 10px; background: var(--line); object-fit: cover; }
+.stack .covers label { display: grid; grid-template-columns: auto auto; justify-content: start; align-items: center; gap: 6px 10px; }
+.covers label span { grid-column: 2; }
 progress { width: 100%; height: 10px; accent-color: var(--accent); }
 small { color: var(--soft); }
 .rows .check { flex: 1; align-items: flex-start; }

@@ -40,7 +40,9 @@ Second service du `docker-compose.yml` (`telmi-podcasts-web`), même image. Bibl
   - `taken_by_siblings` : un épisode sorti d'un thème (`moved_titles`) retourne au reste, un épisode exclu non.
 - « À ranger » vient de l'état des dossiers (section `others`, titre absent de `added_titles`), pas des journaux : l'alerte reste tant qu'on n'a pas choisi.
 - ⚠️ Sortir un titre long d'un dossier peut supprimer une collision de noms tronqués, et changer le nom attendu de l'épisode jumeau : `adopt_renamed` renomme son fichier, sinon il serait téléchargé en double.
-- **Génériques** (`/generiques`) : écoute, nombre d'épisodes reconnus, retrait (le WAV est gardé). L'ajout se fait depuis la page d'un épisode, pour sa section ou toutes celles du pack.
+- **Génériques** (section « Pub du début » en bas de la page d'un pack, `intro_block`) : écoute, nombre d'épisodes reconnus, retrait (le WAV est gardé). L'ajout se fait depuis la page d'un épisode, pour sa section ou toutes celles du pack.
+- **Ajout** (`/ajouter`) : `apple_feed` traduit un lien Apple Podcasts en flux RSS par l'API lookup d'iTunes. `common_ending` propose la fin commune à 80 % des titres. Les images d'un podcast pas encore ajouté passent par `/pochette` (la CSP n'autorise que nos images) ; le choix n'apparaît que si l'image du dernier épisode est différente.
+- **`title_cut` et émojis** (`short_title`, generate_pack.py) n'agissent que sur les titres écrits et lus par la boîte. Les noms de fichiers, les mots-clés et `title_key` gardent le titre du flux : ne pas les raccourcir, sinon tout serait retéléchargé.
 - **Il ne supprime jamais un MP3 ni un pack.** Retirer un pack déplace son entrée de `podcasts.json` vers `podcasts.retires.json`, uuid compris.
 - Une mise à jour lancée depuis la page est un `update.py` en sous-processus, avec le même verrou et un journal `logs/update-AAAA-MM-JJ-HHMMSS.log`.
 - Les résumés et « À regarder » (7 jours) viennent de **l'analyse du texte des journaux** (`parse_log`) : changer un `print` d'`update.py`, `intro.py` ou `download_podcast.py` peut la casser. Une pub signalée disparaît quand le tag `telmi_intro` du MP3 n'indique plus « introuvable ».

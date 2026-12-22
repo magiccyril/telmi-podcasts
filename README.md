@@ -136,9 +136,19 @@ Un verrou (`.update.lock` dans le dossier de données) empêche le Mac et Harbou
 
 ### Backoffice
 
-`web.py` sert une page web sur Harbour (`https://telmi.18ruedivona.fr`, derrière Authelia) : packs et épisodes, résultat des mises à jour, coupe des pubs non reconnues (à l'écoute, annulable), génériques, rangement et exclusion d'un épisode, gestion des sections d'un pack, copie sur les cartes SD, ajout ou retrait d'un podcast, mise à jour à la demande. Retirer un podcast arrête son suivi sans effacer ses fichiers, et on peut le remettre. Pour l'essayer sur le Mac : `python3 web.py --data <dossier>`, puis <http://127.0.0.1:8080>.
+`web.py` sert une page web sur Harbour (`https://telmi.18ruedivona.fr`, derrière Authelia) : packs et épisodes, résultat des mises à jour, coupe des pubs non reconnues (à l'écoute, annulable), génériques, rangement et exclusion d'un épisode, gestion des sections d'un pack, copie sur les cartes SD, ajout ou retrait d'un podcast, titres raccourcis et choix de la pochette, mise à jour à la demande. Retirer un podcast arrête son suivi sans effacer ses fichiers, et on peut le remettre. Pour l'essayer sur le Mac : `python3 web.py --data <dossier>`, puis <http://127.0.0.1:8080>.
 
 ### Ajouter un podcast
+
+Le plus simple est la page « Ajouter » du backoffice. Elle accepte un nom de podcast Radio France, un lien Apple Podcasts ou l'adresse d'un flux RSS.
+
+1. Vérifier la liste des épisodes, écarter les titres inutiles (bande-annonce, extraits pour abonnés…), choisir la pochette. Si tous les titres finissent par le même texte, il est proposé dans « Texte à retirer des titres ».
+2. « Ajouter et télécharger », ou « Ajouter et découper en sections » pour préparer le menu avant de télécharger quoi que ce soit.
+3. Écouter le début d'un ou deux épisodes. S'il y a une pub, enregistrer le générique depuis la page d'un épisode : la section « Pub du début » de la page du pack le montre ensuite.
+
+« Titres et pochette », sur la page d'un pack, change ces réglages plus tard.
+
+En ligne de commande :
 
 ```bash
 python3 update.py --add            # recherche Radio France
@@ -219,6 +229,8 @@ Une entrée de `podcasts.json` :
 - **Section « reste »** : `"others": true` sur une section lui donne tous les épisodes de sa source qu'aucune autre section du pack n'a retenus (son `exclude` s'applique toujours). Un nouvel épisode atterrit donc là tant qu'aucun thème ne le prévoit, au lieu de disparaître. Exemples : « Autres histoires » dans Les Odyssées, « Épisodes spéciaux » dans La Grimm Académie. Le backoffice les signale « À ranger » tant qu'on ne les a pas rangés dans un thème, laissés là ou exclus.
 - **Sections au backoffice** (page « Sections » d'un pack) : ajouter, modifier, déplacer ou supprimer une section, ou découper un pack simple. On voit les épisodes avant d'enregistrer, et on peut en cocher ou décocher à la main. Les fichiers déjà téléchargés sont déplacés, jamais retéléchargés ; ceux qui n'ont plus de section vont dans `.exclus/` et en reviennent si une section les reprend. La page montre aussi les épisodes du flux qu'aucune section ne prend.
 - **Choix par épisode**, faits depuis la page d'un épisode au backoffice : le ranger dans une autre section du même podcast, le laisser dans la section « reste », ou l'exclure du pack. Ils passent avant les mots-clés et restent valables aux mises à jour suivantes. Un épisode exclu est gardé dans `.exclus/` et peut être remis depuis la page du pack.
+- **Titres** : `"title_cut": ["texte"]` sur un pack retire ce texte des titres affichés et lus par la boîte. Les émojis sont toujours retirés.
+- **Pochette** : `"cover": "podcast"` sur un pack simple garde l'image officielle du podcast même si des épisodes sont écartés. Sans ça, un pack filtré prend l'image de son épisode le plus récent.
 - **Nouveautés** : `"latest": 10` sur un pack à sections ajoute en tête du menu une section « Nouveautés » avec les 10 épisodes les plus récents, toutes sections confondues. Chaque épisode reste aussi dans sa section, mais ses fichiers ne sont pas dupliqués dans le pack. Utilisé pour Wild et Les Odyssées.
 - **Ordre des épisodes** : par défaut, du plus récent au plus ancien. `"order": "episode"` (sur un pack, ou sur une seule section) remet chaque série dans l'ordre de ses numéros d'épisode, repérés dans les titres : « S01 - EP03 », « 3. … », « 3/5 », « Épisode 3 », « (Ep.3) », « (2e épisode) », « (Partie 2) ». Chaque série reste groupée à la place de son épisode le plus récent, et les épisodes sans numéro ne bougent pas : dans un thème des Odyssées, Versailles 1 à 5 se suivent, sans que tous les « 1/x » de séries différentes passent en tête.
 - **Pubs** : `intro` (chemin d'un extrait du générique), posé par `--intro`, sur un pack ou une section.
