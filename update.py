@@ -43,8 +43,11 @@ import os
 import re
 import shutil
 import signal
+import socket
 import sys
 import tempfile
+import threading
+import time
 import unicodedata
 import uuid
 from datetime import datetime
@@ -70,7 +73,8 @@ CONFIG_DIR = DEFAULT_DATA
 CONFIG = CONFIG_DIR / "podcasts.json"
 INTROS = "intros"  # extraits de générique, à côté de podcasts.json
 LOCK_NAME = ".update.lock"
-LOCK_STALE_HOURS = 12
+LOCK_BEAT = 30      # secondes entre deux signes de vie
+LOCK_STALE = 600    # sans signe de vie depuis ce temps, le verrou est abandonné
 
 
 def use_data(data: Path) -> None:
@@ -95,20 +99,33 @@ def use_data(data: Path) -> None:
           f"C'est désormais celle-ci qui fait foi.")
 
 
+def lock_text(data: Path) -> str:
+    """Qui tient le verrou, ou "" s'il est libre ou abandonné."""
+    path = data / LOCK_NAME
+    try:
+        if time.time() - path.stat().st_mtime > LOCK_STALE:
+            return ""
+        return path.read_text().strip()
+    except FileNotFoundError:
+        return ""
+
+
 class UpdateLock:
     """Empêche deux update.py de tourner en même temps sur le même dossier (le Mac et Harbour).
-    Un simple fichier créé en exclusif : flock n'est pas fiable à travers SMB et NFS. Un verrou
-    de plus de LOCK_STALE_HOURS heures est considéré comme abandonné (machine éteinte en route)."""
+    Un simple fichier créé en exclusif : flock n'est pas fiable à travers SMB et NFS. Celui qui le
+    tient le rafraîchit toutes les LOCK_BEAT secondes : un verrou qui n'a pas bougé depuis
+    LOCK_STALE secondes est abandonné (programme tué, machine éteinte). `on_lost` est appelé si un
+    autre l'a repris entre-temps (Mac sorti de veille)."""
 
-    def __init__(self, data: Path):
+    def __init__(self, data: Path, on_lost=None):
         self.path = data / LOCK_NAME
-        self.held = False
+        self.on_lost = on_lost
+        self.text = ""
+        self.done = threading.Event()
 
     def __enter__(self):
-        import socket
-        import time
         try:
-            if time.time() - self.path.stat().st_mtime > LOCK_STALE_HOURS * 3600:
+            if time.time() - self.path.stat().st_mtime > LOCK_STALE:
                 print(f"Verrou abandonné supprimé : {self.path.read_text().strip()}")
                 self.path.unlink()
         except FileNotFoundError:
@@ -116,16 +133,32 @@ class UpdateLock:
         try:
             fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o664)
         except FileExistsError:
-            raise SystemExit(f"Une mise à jour tourne déjà : {self.path.read_text().strip()}\n"
-                             f"Si ce n'est plus le cas, supprime {self.path}")
+            raise SystemExit(f"Une mise à jour tourne déjà : {lock_text(self.path.parent)}\n"
+                             f"Si elle a été tuée, son verrou sera ignoré dans {LOCK_STALE // 60} minutes.")
+        self.text = f"{socket.gethostname()} pid {os.getpid()} depuis {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
         with os.fdopen(fd, "w") as f:
-            f.write(f"{socket.gethostname()} pid {os.getpid()} depuis {time.strftime('%Y-%m-%d %H:%M')}\n")
-        self.held = True
+            f.write(self.text)
+        threading.Thread(target=self.beat, daemon=True).start()
         return self
 
+    def beat(self) -> None:
+        while not self.done.wait(LOCK_BEAT):
+            try:
+                if self.path.read_text() != self.text:
+                    if self.on_lost:
+                        self.on_lost()
+                    return
+                os.utime(self.path)
+            except OSError:
+                pass   # NAS injoignable un instant : on réessaie au battement suivant
+
     def __exit__(self, *exc):
-        if self.held:
-            self.path.unlink(missing_ok=True)
+        self.done.set()
+        try:
+            if self.path.read_text() == self.text:
+                self.path.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def load_config() -> list:
@@ -548,7 +581,8 @@ def main() -> None:
     if args.dry_run:  # ne modifie rien, pas besoin de verrou
         run(args)
         return
-    with UpdateLock(args.data):
+    # Verrou repris par un autre : s'arrêter comme sur un SIGTERM plutôt que d'écrire à deux
+    with UpdateLock(args.data, on_lost=lambda: os.kill(os.getpid(), signal.SIGTERM)):
         run(args)
 
 

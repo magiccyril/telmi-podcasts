@@ -334,7 +334,8 @@ def _build(sections: list, grouped: bool, out_base: Path, pack_title: str, menu_
             if grouped:
                 title = strip_section_prefix(title, section_title)
             title = short_title(title, title_cut)
-            episodes.append({"path": f, "title": title, "cover": extract_cover(f), "date": extract_date(f)})
+            # Pas les pochettes : gardées ensemble, celles de Wild pesaient 600 Mo (OOM le 2026-12-22)
+            episodes.append({"path": f, "title": title, "date": extract_date(f)})
         section_episodes.append(episodes)
 
     # Section « Nouveautés » : elle occupe l'index 0, les vraies sections sont décalées de 1
@@ -381,7 +382,7 @@ def _build(sections: list, grouped: bool, out_base: Path, pack_title: str, menu_
         pack_cover = source_title_png.read_bytes()
         print(f"  Couverture : title.png trouvé dans le dossier source")
     else:
-        pack_cover = section_episodes[0][0]["cover"]
+        pack_cover = extract_cover(section_episodes[0][0]["path"])
     # Comme Telmi Sync : title.png en 640×480 (l'image affichée par la boîte) et cover.png en
     # 512×512 (la pochette carrée, déclarée dans metadata.json). Un title.png carré s'affiche mal.
     make_cover_image(pack_cover, out_dir / "title.png")
@@ -395,11 +396,11 @@ def _build(sections: list, grouped: bool, out_base: Path, pack_title: str, menu_
     for s, ((section_title, input_dir), episodes) in enumerate(zip(sections, section_episodes)):
         if grouped:
             section_png = input_dir / "title.png"
-            section_cover = section_png.read_bytes() if section_png.exists() else episodes[0]["cover"]
+            section_cover = section_png.read_bytes() if section_png.exists() else extract_cover(episodes[0]["path"])
             make_image(section_cover, section_title, images_dir / f"s{s + offset}.png")
             print(f"  s{s + offset}.png : {section_title}")
         for i, ep in enumerate(episodes):
-            make_image(ep["cover"], ep["title"], images_dir / f"{prefix(s)}ep{i}.png")
+            make_image(extract_cover(ep["path"]), ep["title"], images_dir / f"{prefix(s)}ep{i}.png")
             print(f"  {prefix(s)}ep{i}.png : {ep['title']}")
 
     # TTS

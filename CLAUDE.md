@@ -14,7 +14,7 @@ Depuis le 2026-10-15, la routine est `python3 update.py`. Le script lit `podcast
 
 Depuis le 2026-10-16, les données vivent dans le dataset TrueNAS `tank/media/stories` (sous-dossier `telmi/`, ~15 Go). Le Mac y accède par le partage SMB `Media` : `/Volumes/Media/stories/telmi`, qui est le défaut de `--data`. La variable `TELMI_DATA` permet de changer ce défaut. Le dépôt ne garde que le code, `podcasts.json`, `intros/` et `piper_models/`.
 
-**`podcasts.json` et `intros/` y vivent aussi depuis le 2026-12-21** (`use_data`), pour que le Mac et Harbour partagent la même configuration. Les chemins `"intro"` du JSON sont relatifs à ce dossier. Au premier lancement sur un dossier sans `podcasts.json`, celui du dépôt est copié, avec les `intros/*.wav` absents. Les copies du dépôt sont à supprimer une fois la migration faite sur le NAS. `.update.lock`, créé en exclusif (pas de `flock`, peu fiable à travers SMB et NFS), empêche deux `update.py` simultanés. Un verrou de plus de 12 h est considéré comme abandonné. `--dry-run` ne le prend pas.
+**`podcasts.json` et `intros/` y vivent aussi depuis le 2026-12-21** (`use_data`), pour que le Mac et Harbour partagent la même configuration. Les chemins `"intro"` du JSON sont relatifs à ce dossier. Au premier lancement sur un dossier sans `podcasts.json`, celui du dépôt est copié, avec les `intros/*.wav` absents. Les copies du dépôt sont à supprimer une fois la migration faite sur le NAS. `.update.lock`, créé en exclusif (pas de `flock`, peu fiable à travers SMB et NFS), empêche deux `update.py` simultanés. Celui qui le tient le rafraîchit toutes les 30 s ; sans signe de vie depuis 10 min, il est abandonné (`lock_text` le voit libre, `UpdateLock` le remplace). Si un autre l'a repris entre-temps, `update.py` s'arrête (`on_lost`). `web.py` retire tout de suite celui d'un `update.py` tué sous ses yeux (`wait_update`). `--dry-run` ne le prend pas.
 
 ### Harbour — Dockerfile, docker-compose.yml, nightly.sh
 
@@ -48,6 +48,7 @@ Second service du `docker-compose.yml` (`telmi-podcasts-web`), même image. Bibl
 - Les résumés et « À regarder » (7 jours) viennent de **l'analyse du texte des journaux** (`parse_log`) : changer un `print` d'`update.py`, `intro.py` ou `download_podcast.py` peut la casser. Une pub signalée disparaît quand le tag `telmi_intro` du MP3 n'indique plus « introuvable ».
 - Limite connue : les nouveaux épisodes d'une source sans générique (« Encore une histoire ») gardent leur pub sans être signalés.
 - `update.py` écrit `podcasts.json` par remplacement atomique et sort proprement sur SIGTERM (verrou retiré).
+- **Mémoire** : le conteneur est limité à 1 Go. Ne jamais garder les pochettes de tout un pack (614 Mo pour Wild : `update.py` tué le 2026-12-22, verrou resté en place). `_build` les relit une par une. Un journal qui s'arrête net, sans erreur : chercher `oom-kill` dans `journalctl -k` sur Harbour.
 
 Si le dossier n'existe pas, `update.py` **s'arrête** au lieu de le créer. Partage non monté = `/Volumes/Media` absent : créer le dossier ferait écrire les MP3 sur le disque local sans qu'on le voie. Pour monter le partage : Finder → ⌘K → `smb://192.168.81.12/Media`.
 

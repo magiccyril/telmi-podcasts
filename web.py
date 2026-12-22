@@ -169,10 +169,7 @@ def shelves(entry: dict, index: int) -> list:
 
 
 def lock_text() -> str:
-    try:
-        return (DATA / update.LOCK_NAME).read_text().strip()
-    except FileNotFoundError:
-        return ""
+    return update.lock_text(DATA)
 
 
 def next_run() -> Optional[datetime]:
@@ -836,7 +833,18 @@ def start_update(title: str = "") -> None:
             cmd += ["--", title]
         with open(log, "w") as out:
             RUN = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
-        threading.Thread(target=RUN.wait, daemon=True).start()
+        threading.Thread(target=wait_update, args=(RUN,), daemon=True).start()
+
+
+def wait_update(run: subprocess.Popen) -> None:
+    """Attend la fin d'update.py. Tué net (mémoire), il n'a pas pu retirer son verrou."""
+    run.wait()
+    lock = DATA / update.LOCK_NAME
+    try:
+        if lock.read_text().startswith(f"{socket.gethostname()} pid {run.pid} "):
+            lock.unlink()
+    except OSError:
+        pass
 
 
 # --- Cartes SD ---
@@ -1927,7 +1935,7 @@ def main() -> None:
     server = ThreadingHTTPServer((args.host, args.port), Handler)
 
     def stop(*_):
-        # update.py retire son verrou en s'arrêtant ; sinon il bloquerait les 12 h suivantes
+        # update.py retire son verrou en s'arrêtant ; sinon il bloquerait dix minutes de plus
         if RUN and RUN.poll() is None:
             RUN.terminate()
             try:

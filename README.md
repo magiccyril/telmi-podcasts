@@ -132,7 +132,7 @@ python3 update.py --install /Volumes/SD  # et copier les packs nouveaux ou modif
 ssh harbour docker exec -it telmi-podcasts python3 update.py --add
 ```
 
-Un verrou (`.update.lock` dans le dossier de données) empêche le Mac et Harbour de tourner en même temps. Il ne reste au Mac que la copie sur les cartes SD (`--install`).
+Un verrou (`.update.lock` dans le dossier de données) empêche le Mac et Harbour de tourner en même temps. Si une mise à jour est tuée, il est ignoré au bout de 10 minutes : rien à supprimer à la main, il suffit de relancer. Il ne reste au Mac que la copie sur les cartes SD (`--install`).
 
 ### Backoffice
 
