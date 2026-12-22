@@ -24,6 +24,9 @@ Format d'une entrée de podcasts.json :
               optionnellement include / exclude / folder : on choisit la section, puis l'épisode
   intro       (optionnel, sur un pack ou une section) extrait du générique, ou liste d'extraits,
               posé par --intro ou le backoffice : tout ce qui le précède (les pubs) est coupé
+  others      (sur une section) prend tout ce qu'aucune autre section de sa source ne retient ;
+              avec "quiet", sans signaler ses nouveaux épisodes comme « à ranger »
+  manual      (sur une section) aucun mot-clé : seulement les épisodes choisis à la main
   added_titles, moved_titles, excluded_titles   (posés par le backoffice) choix par épisode,
               qui passent avant include / exclude
   look        présentation du pack à sa dernière génération (generate_pack.LOOK)
@@ -213,14 +216,22 @@ def new_ref_name(title: str) -> str:
 def taken_by_siblings(section: dict, sections: list, cache: dict) -> set:
     """Pour une section `"others": true` : les titres déjà retenus par les autres sections de la
     même source. La section « reste » prend tout le reste, y compris les nouveaux épisodes qu'aucun
-    filtre ne prévoit encore."""
+    filtre ne prévoit encore. Un épisode exclu d'un thème reste « retenu » : il ne revient pas ici."""
     taken = set()
     for sib in sections:
         if sib is section or sib.get("others") or source_key(sib) != source_key(section):
             continue
         _, _, episodes = fetch(sib, cache)
-        taken |= {ep["title"] for ep in filter_episodes(episodes, sib.get("include"), sib.get("exclude"))}
+        added, moved = title_keys(sib, ADDED), title_keys(sib, MOVED)
+        taken |= {ep["title"] for ep in by_words(sib, episodes) if not moved or title_key(ep["title"]) not in moved}
+        if added:
+            taken |= {ep["title"] for ep in episodes if title_key(ep["title"]) in added}
     return taken
+
+
+def by_words(source: dict, episodes: list) -> list:
+    """Ce que retiennent les mots-clés. Rien pour une section `"manual": true`, composée à la main."""
+    return [] if source.get("manual") else filter_episodes(episodes, source.get("include"), source.get("exclude"))
 
 
 # Choix faits épisode par épisode au backoffice, dans la section concernée. Ils passent avant les
@@ -236,8 +247,7 @@ def title_keys(source: dict, *fields: str) -> set:
 
 def select_episodes(source: dict, episodes: list, skip: Optional[set] = None) -> list:
     """Les épisodes d'une source : ses filtres, moins `skip`, puis les choix faits à la main."""
-    kept = {id(ep) for ep in filter_episodes(episodes, source.get("include"), source.get("exclude"))
-            if ep["title"] not in (skip or ())}
+    kept = {id(ep) for ep in by_words(source, episodes) if ep["title"] not in (skip or ())}
     added, dropped = title_keys(source, ADDED), title_keys(source, MOVED, EXCLUDED)
     if not added and not dropped:
         return [ep for ep in episodes if id(ep) in kept]
@@ -305,7 +315,7 @@ def sync_source(source: dict, args, cache: dict, indent: str = "  ", skip: Optio
     if not episodes:
         print(f"{indent}Aucun épisode ne correspond au filtre.")
         return None
-    if source.get("include") or source.get("exclude"):
+    if source.get("include") or source.get("exclude") or source.get("manual"):
         # Couverture = celle de l'épisode retenu le plus récent, plus parlante que celle du
         # podcast entier quand on n'en garde qu'une série.
         cover = episodes[0]["image_url"] or cover
@@ -577,7 +587,7 @@ def run(args) -> None:
             avoid = set()  # titres retenus par le pack : jamais pris comme témoins
             for src in sections or [entry]:
                 _, _, eps = fetch(src, cache)
-                avoid |= {ep["title"] for ep in filter_episodes(eps, src.get("include"), src.get("exclude"))}
+                avoid |= {ep["title"] for ep in by_words(src, eps)}
                 avoid |= {ep["title"] for ep in select_episodes(src, eps)}
             ad_ctx = {"witnesses": witnesses, "avoid": avoid, "alerts": ad_alerts, "pack": title}
         try:
@@ -592,7 +602,7 @@ def run(args) -> None:
                                          order=entry.get("order"), ads=entry.get("ads"), ad_ctx=ad_ctx)
                     if result:
                         synced.append((section["title"], *result))
-                        if section.get("others") and known and result[1]:
+                        if section.get("others") and not section.get("quiet") and known and result[1]:
                             _, _, eps = fetch(section, cache)
                             placed = title_keys(section, ADDED)
                             n = sum(title_key(ep["title"]) not in placed for ep in select_episodes(section, eps, skip))

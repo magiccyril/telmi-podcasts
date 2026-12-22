@@ -54,8 +54,8 @@ summary { cursor: pointer; padding: 12px 0; font-weight: 600; }
 summary span { color: var(--soft); font-weight: 400; font-size: .88rem; }
 details[open] { padding-bottom: 16px; }
 pre { overflow-x: auto; font-size: .8rem; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px; }
-.stack { display: grid; gap: 16px; margin: 16px 0; }
-.stack label { display: grid; gap: 6px; }
+.stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; margin: 16px 0; }
+.stack label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
 .stack .check { display: flex; gap: 8px; align-items: center; }
 .line { display: flex; gap: 10px; }
 input:not([type=checkbox]), select { font: inherit; width: 100%; padding: 9px 12px; border-radius: 8px; border: 1px solid var(--soft); background: var(--panel); color: var(--ink); }
@@ -70,6 +70,12 @@ button:disabled { opacity: .5; cursor: default; }
 [hidden] { display: none !important; }
 .stack label span { color: var(--soft); }
 .pack-head + .notice { margin-top: 24px; }
+small { color: var(--soft); }
+.rows .check { flex: 1; align-items: flex-start; }
+.rows .check input { margin-top: 6px; flex: none; }
+.rows .check span { color: inherit; }
+.rows .check .tag { color: var(--on-tag); white-space: normal; }
+.stack select { min-width: 0; }
 @media (max-width: 520px) {
   main { padding: 20px 16px 48px; } header { padding: 10px 16px; }
   .packs { grid-template-columns: repeat(2, 1fr); }

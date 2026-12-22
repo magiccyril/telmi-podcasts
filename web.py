@@ -10,6 +10,7 @@ la fait devant (vhost telmi.* de swag). Aucun MP3 ni pack n'est jamais supprimé
 """
 
 import argparse
+import copy
 import hashlib
 import html
 import io
@@ -149,7 +150,7 @@ def pending(entry: dict) -> int:
 
 def unsorted(source: dict, files: list, infos: list) -> list:
     """Les épisodes d'une section « reste » que personne n'a encore rangés ni laissés là."""
-    if not source.get("others"):
+    if not source.get("others") or source.get("quiet"):
         return []
     placed = update.title_keys(source, update.ADDED)
     return [f for f, i in zip(files, infos) if title_key(i["title"]) not in placed]
@@ -467,6 +468,267 @@ def sort_episode(uid: str, index: int, action: str, path: Optional[Path] = None,
         raise Refused("Une mise à jour est en cours. Réessaie quand elle sera finie.")
 
 
+# --- Sections d'un pack ---
+
+FEED_MINUTES = 10
+_feeds: dict = {}
+# Ce qui passe du pack à sa première section quand on le découpe
+SOURCE_FIELDS = ("radiofrance", "rss", "include", "exclude", "manual", "intro", "folder",
+                 update.ADDED, update.MOVED, update.EXCLUDED)
+
+
+def feeds(entry: dict) -> dict:
+    """Les flux d'un pack, gardés quelques minutes, sous la forme du cache d'update.fetch."""
+    out = {}
+    for s in sources(entry):
+        key = update.source_key(s)
+        if key not in _feeds or time.time() - _feeds[key][0] > FEED_MINUTES * 60:
+            try:
+                _feeds[key] = (time.time(), update.fetch(s, {}))
+            except (Exception, SystemExit) as err:
+                raise Refused(f"Impossible de lire ce podcast : {err}")
+        out[key] = _feeds[key][1]
+    return out
+
+
+def selection(entry: dict, cache: dict) -> list:
+    """Pour chaque section, ses épisodes : {title_key: titre}."""
+    out = []
+    for s in sources(entry):
+        skip = update.taken_by_siblings(s, sources(entry), cache) if s.get("others") else None
+        out.append({title_key(x["title"]): x["title"]
+                    for x in update.select_episodes(s, update.fetch(s, cache)[2], skip)})
+    return out
+
+
+def folder_name(source: dict) -> str:
+    return update.source_dir(source, DATA).name
+
+
+def files_by_key(folder: Path) -> dict:
+    files = sorted(folder.glob("*.mp3")) if folder.is_dir() else []
+    with ThreadPoolExecutor(12) as pool:
+        return {title_key(i["title"]): f for f, i in zip(files, pool.map(mp3_info, files))}
+
+
+def plan_moves(old: dict, new: dict, cache: dict) -> list:
+    """Les déplacements [(fichier, destination)] pour que les dossiers suivent les sections de
+    `new`. Rien n'est effacé ni retéléchargé : un épisode qui n'a plus de section va dans
+    `.exclus/`, et en revient si une section le reprend. Un fichier que sa section ne prévoyait
+    déjà pas (disparu du flux, par exemple) n'est pas touché tant qu'elle existe."""
+    here = {folder_name(s): files_by_key(update.source_dir(s, DATA)) for s in sources(old)}
+    # Les épisodes disparus du flux suivent aussi les mots-clés
+    cache = dict(cache)
+    for s in sources(old):
+        title, cover, eps = cache[update.source_key(s)]
+        known = {title_key(x["title"]) for x in eps}
+        gone = [{"title": mp3_info(f)["title"]} for k, f in here[folder_name(s)].items() if k not in known]
+        cache[update.source_key(s)] = (title, cover, eps + gone)
+    before = {folder_name(s): sel for s, sel in zip(sources(old), selection(old, cache))}
+    after = {folder_name(s): sel for s, sel in zip(sources(new), selection(new, cache))}
+    # Deux sections de sources différentes ne s'échangent rien : les titres peuvent se ressembler
+    kind = {folder_name(s): update.source_key(s) for s in sources(old) + sources(new)}
+    moves, leaving = [], []
+    present = {name: set() for name in after}
+    for name, files in here.items():
+        for key, f in files.items():
+            if name in after and (key in after[name] or key not in before[name]):
+                present[name].add(key)
+            else:
+                leaving.append((name, key, f))
+    for name, key, f in leaving:
+        to = next((n for n in after if kind[n] == kind[name] and key in after[n] and key not in present[n]), None)
+        if to:
+            present[to].add(key)
+        moves.append((f, (DATA / to if to else DATA / SET_ASIDE / name) / f.name))
+    for old_name in dict.fromkeys([*here, *after, *new.get("old_folders", [])]):
+        for key, f in files_by_key(DATA / SET_ASIDE / old_name).items():
+            to = next((n for n in after if key in after[n] and key not in present[n]
+                       and kind.get(old_name, kind[n]) == kind[n]), None)
+            if to:
+                present[to].add(key)
+                moves.append((f, DATA / to / f.name))
+    return moves
+
+
+def with_originals(moves: list) -> list:
+    """Ajoute les originaux des épisodes coupés, pour que la coupe reste annulable."""
+    return moves + [(original_of(a), original_of(b)) for a, b in moves
+                    if original_of(a) != original_of(b) and original_of(a).is_file()]
+
+
+def free_folder(name: str) -> str:
+    used = {normalize(folder_name(s)) for x in entries() + removed_entries() for s in sources(x)}
+    used |= {normalize(f) for x in entries() for f in x.get("old_folders", [])}
+    n, folder = 1, name
+    while normalize(folder) in used or any((DATA / folder).glob("*.mp3")):
+        n += 1
+        folder = f"{name} {n}"
+    return folder
+
+
+def episode_id(key: str) -> str:
+    return hashlib.sha1(key.encode()).hexdigest()[:12]
+
+
+def draft_section(entry: dict, index: Optional[int], form: dict, cache: dict, picks: Optional[set] = None):
+    """(pack modifié, section) d'après le formulaire. `index` None : nouvelle section. `picks` :
+    les épisodes cochés, ou None pour s'en tenir aux mots-clés et aux choix déjà faits."""
+    entry = copy.deepcopy(entry)
+    was = set()
+    if index is not None:
+        section = entry["sections"][index]
+        section["folder"] = folder_name(section)   # le dossier ne suit pas un changement de titre
+        was = set(selection(entry, cache)[index])
+    else:
+        if not entry.get("sections"):   # pack simple : ses épisodes deviennent la section « reste »
+            folder = folder_name(entry)
+            rest = {"title": form.get("rest", "").strip() or "Autres histoires"}
+            rest.update({k: entry.pop(k) for k in SOURCE_FIELDS if k in entry})
+            rest.update(folder=folder, others=True, quiet=True)
+            entry["sections"] = [rest]
+        listed = entry["sections"]
+        n = form.get("source", "")
+        base = listed[int(n)] if n.isdigit() and int(n) < len(listed) else listed[0]
+        family = [s for s in listed if update.source_key(s) == update.source_key(base)]
+        if not base.get("include") and not base.get("manual") and not any(s.get("others") for s in family):
+            base.update(others=True, quiet=True)   # prenait tout : laisse la place à la nouvelle
+        section = {"title": "", **{k: base[k] for k in ("radiofrance", "rss", "ads") if k in base}}
+        if base.get("intro") and all(s.get("intro") == base["intro"] for s in family):
+            section["intro"] = copy.deepcopy(base["intro"])
+        section["folder"] = free_folder(safe_folder_name(f"{entry['title']} - {form.get('title', '').strip()}"))
+        listed.append(section)
+    section["title"] = form.get("title", "").strip()
+    if not section.get("others"):
+        include, exclude = words(form.get("include", "")), words(form.get("exclude", ""))
+        # Sans mot-clé, une section prendrait tout le podcast : seulement si c'était déjà le cas
+        by_hand = index is None or is_theme(section)
+        for field, value in (("include", include), ("exclude", exclude)):
+            section.pop(field, None)
+            if value:
+                section[field] = value
+        if include:
+            section.pop("manual", None)
+        elif by_hand:
+            section["manual"] = True
+    # Place dans le menu : après la section dont on donne le dossier, ou en premier
+    listed = entry["sections"]
+    if "after" in form:
+        listed.remove(section)
+        at = next((i + 1 for i, s in enumerate(listed) if folder_name(s) == form["after"]), 0)
+        listed.insert(at, section)
+    if section.get("others"):
+        return entry, section
+    here = next(i for i, s in enumerate(listed) if s is section)
+    episodes = {title_key(x["title"]): x for x in update.fetch(section, cache)[2]}
+    if picks is not None:
+        try:
+            seen = float(form.get("seen") or "inf")
+        except ValueError:
+            raise Refused("Formulaire incomplet. Recharge la page.")
+        matched = {title_key(x["title"]) for x in update.by_words(section, list(episodes.values()))}
+        for key in selection(entry, cache)[here]:
+            # Un épisode arrivé depuis l'affichage n'a pas pu être décoché
+            if key in episodes and episode_id(key) not in picks and episodes[key]["timestamp"] <= seen:
+                set_choice(section, update.ADDED, episodes[key]["title"], False)
+                if key in matched:
+                    set_choice(section, update.MOVED, episodes[key]["title"], True)
+        chosen = selection(entry, cache)[here]
+        for key, x in episodes.items():
+            if episode_id(key) in picks and key not in chosen:
+                for field in (update.MOVED, update.EXCLUDED):
+                    set_choice(section, field, x["title"], False)
+                set_choice(section, update.ADDED, x["title"], True)
+    # Un épisode qui arrive dans cette section quitte celle où il était
+    release(listed, section, was - set(selection(entry, cache)[here]))
+    after = selection(entry, cache)
+    for key, title in after[here].items():
+        if key in was:
+            continue
+        for i, s in enumerate(listed):
+            if i != here and key in after[i] and update.source_key(s) == update.source_key(section):
+                set_choice(s, update.ADDED, title, False)
+                if not s.get("others"):
+                    set_choice(s, update.MOVED, title, True)
+    return entry, section
+
+
+def release(listed: list, section: dict, keys: set) -> None:
+    """Des épisodes quittent `section` : celle d'où ils venaient peut les reprendre."""
+    for s in listed:
+        if s is not section and update.source_key(s) == update.source_key(section):
+            for title in [t for t in s.get(update.MOVED, []) if title_key(t) in keys]:
+                set_choice(s, update.MOVED, title, False)
+
+
+def without_section(entry: dict, index: int, cache: dict) -> dict:
+    entry = copy.deepcopy(entry)
+    keys = set(selection(entry, cache)[index])
+    gone = entry["sections"].pop(index)
+    if not entry["sections"]:
+        raise Refused("C'est la dernière section du pack. Retire plutôt le pack.")
+    release(entry["sections"], gone, keys)
+    entry.setdefault("old_folders", []).append(folder_name(gone))
+    # Ce qui était exclu le reste, au lieu de revenir par la section « reste »
+    rest = next((s for s in entry["sections"] if s.get("others") and update.source_key(s) == update.source_key(gone)), None)
+    for title in gone.get(update.EXCLUDED, []) if rest else []:
+        set_choice(rest, update.EXCLUDED, title, True)
+    return entry
+
+
+def change_sections(uid: str, check: str, change) -> None:
+    """Applique `change(pack, flux) -> pack` et déplace les fichiers. `check` : les dossiers des
+    sections au moment où la page a été affichée."""
+    pack = next((x for x in entries() if x.get("uuid") == uid), None)
+    if not pack:
+        raise Refused("Ce pack n'existe plus.")
+    cache = feeds(pack)   # avant de prendre le verrou : la lecture peut être longue
+    try:
+        with update.UpdateLock(DATA), CONFIG_LOCK:
+            current = entries()
+            at = next((i for i, x in enumerate(current) if x.get("uuid") == uid), None)
+            if at is None or sections_state(current[at]) != check:
+                raise Refused("Les sections ont changé entre-temps. Recharge la page.")
+            new = change(current[at], cache)
+            moves = with_originals(plan_moves(current[at], new, cache))
+            if any(b.exists() for _, b in moves):
+                raise Refused("Un fichier du même nom existe déjà à cet endroit.")
+            new["rebuild"] = True
+            current[at] = new
+            done = []
+            try:
+                for a, b in moves:
+                    move_file(a, b)
+                    done.append((a, b))
+                write_json(update.CONFIG, current)
+            except BaseException:
+                for a, b in reversed(done):
+                    move_file(b, a)
+                raise
+    except SystemExit:
+        raise Refused("Une mise à jour est en cours. Réessaie quand elle sera finie.")
+
+
+def sections_state(entry: dict) -> str:
+    """Empreinte des sections : change dès qu'un titre, un mot ou un choix change."""
+    return hashlib.sha1(json.dumps(sources(entry) if entry.get("sections") else "", sort_keys=True).encode()).hexdigest()[:12]
+
+
+def save_section(uid: str, index: Optional[int], form: dict, picks: set) -> None:
+    def change(entry: dict, cache: dict) -> dict:
+        title = form.get("title", "").strip()
+        if not normalize(title).strip() or not safe_folder_name(title).strip(". "):
+            raise Refused("Il faut un titre.")
+        new, section = draft_section(entry, index, form, cache, picks)
+        if [normalize(s["title"]) for s in new["sections"]].count(normalize(title)) > 1:
+            raise Refused(f"Il y a déjà une section « {title} ».")
+        here = next(i for i, s in enumerate(new["sections"]) if s is section)
+        if not selection(new, cache)[here]:
+            raise Refused("Cette section serait vide. Coche des épisodes, ou change les mots-clés.")
+        return new
+    change_sections(uid, form.get("state", ""), change)
+
+
 def add_intro(uid: str, index: int, path: Path, start: float, everywhere: bool) -> None:
     """Enregistre le générique repéré dans un épisode, pour sa section ou toutes celles du pack."""
     length = MP3(path).info.length
@@ -682,7 +944,9 @@ def page_pack(uid: str) -> Optional[bytes]:
                 f'{" <span class=tag>À ranger</span>" if f in todo else ""}</span>'
                 f'<time>{e(short_date(i["date"]))}</time></li>' for f, i in zip(files, infos))
             filt = ""
-            if src.get("others"):
+            if src.get("manual"):
+                filt = "<p>Épisodes choisis à la main.</p>"
+            elif src.get("others"):
                 filt = "<p>Reçoit les épisodes qu'aucune autre section ne prend.</p>"
             else:
                 if src.get("include"):
@@ -713,6 +977,7 @@ def page_pack(uid: str) -> Optional[bytes]:
         blocks.append(f'<h2>Épisodes exclus</h2><p>Ils ne sont plus dans le pack. Leur fichier est gardé sur le NAS.</p><ul class="rows">{gone}</ul>')
     actions = "" if busy else (
         button("/lancer", "Mettre à jour ce pack", {"uuid": uid}, "primary")
+        + f'<a class="button" href="/sections/{uid}">Sections</a>'
         + f'<a class="button" href="/retirer/{uid}">Retirer</a>')
     body = (f'<section class="pack-head"><img src="/cover/{uid}" alt=""><div><h1>{e(entry["title"])}</h1>'
             f'<p>{plural(total, "épisode")}, version {entry.get("version", 0)}, source : {e(", ".join(origin))}</p>'
@@ -795,6 +1060,190 @@ def page_episode(uid: str, index: str, key: str) -> Optional[bytes]:
 <h1>{e(info["title"])}</h1>{note}<audio controls preload="metadata" src="/audio/{base}?v={version}"></audio>
 {tools}{extra}{sorting}</section>{script}"""
     return layout(info["title"], body, "packs")
+
+
+def page_sections(uid: str) -> Optional[bytes]:
+    entry = next((x for x in entries() if x.get("uuid") == uid), None)
+    if not entry:
+        return None
+    cache = feeds(entry)
+    chosen = selection(entry, cache)
+    new = f"/section/{uid}/nouvelle"
+    busy = '<p class="notice">Une mise à jour est en cours : les sections seront modifiables quand elle sera finie.</p>' if lock_text() else ""
+    if not entry.get("sections"):
+        body = f"""<p>Ce pack n'a pas de sections : ses {plural(len(chosen[0]), "épisode")} sont dans une seule liste. En ajoutant une section, le menu demandera d'abord de choisir une section, puis un épisode. Les épisodes que tu ne choisis pas iront dans une section à part.</p>
+<div class="actions"><a class="button primary" href="{new}">Découper en sections</a></div>"""
+        return layout("Sections", f'<section class="narrow"><p><a href="/pack/{uid}">{e(entry["title"])}</a></p><h1>Sections</h1>{busy}{body}</section>', "packs")
+    rows = ""
+    for i, (s, sel) in enumerate(zip(entry["sections"], chosen)):
+        how = ("Le reste des épisodes" if s.get("others") else "Choisis à la main" if s.get("manual")
+               else ", ".join(s.get("include", [])) or "Tout le podcast")
+        extra = len(s.get(update.ADDED, [])) if not s.get("others") and not s.get("manual") else 0
+        how += f", et {plural(extra, 'épisode')} à la main" if extra else ""
+        rows += (f'<li><span><a href="/section/{uid}/{i}">{e(s["title"])}</a><br><small>{e(how[:160])}{"…" if len(how) > 160 else ""}</small></span>'
+                 f'<span>{plural(len(sel), "épisode")}</span></li>')
+    spare = spare_episodes(entry, cache, chosen)
+    left = ""
+    if spare:
+        items = "".join(f'<li><span>{e(x["title"])}</span><time>{e(feed_date(x))}</time></li>' for x in spare[:15])
+        left = (f'<h2>{plural(len(spare), "épisode")} dans aucune section</h2><p>Ils ne sont pas téléchargés. Voici les plus récents. '
+                f'Pour en prendre, ajoute une section ou modifie celle qui leur convient.</p><ul class="rows">{items}</ul>')
+    return layout("Sections", f"""<section class="narrow"><p><a href="/pack/{uid}">{e(entry["title"])}</a></p><h1>Sections</h1>{busy}
+<ol class="rows">{rows}</ol><div class="actions"><a class="button primary" href="{new}">Ajouter une section</a></div>{left}</section>""", "packs")
+
+
+def is_theme(source: dict) -> bool:
+    return bool(source.get("include") or source.get("manual")) and not source.get("others")
+
+
+def feed_date(x: dict) -> str:
+    return short_date(datetime.fromtimestamp(x["timestamp"]).strftime("%Y-%m-%d"))
+
+
+def spare_episodes(entry: dict, cache: dict, chosen: list) -> list:
+    """Les épisodes des flux du pack que ni lui ni un autre pack ne retiennent."""
+    out = []
+    for key, (_, _, eps) in cache.items():
+        taken = set()
+        for s, sel in zip(sources(entry), chosen):
+            if update.source_key(s) == key:
+                taken |= set(sel) | update.title_keys(s, update.EXCLUDED)
+        for other in entries():
+            if other.get("uuid") != entry.get("uuid"):
+                for s in sources(other):
+                    if update.source_key(s) == key:
+                        taken |= {title_key(x["title"]) for x in update.select_episodes(s, eps)}
+        out += [x for x in eps if title_key(x["title"]) not in taken]
+    return sorted(out, key=lambda x: x["timestamp"], reverse=True)
+
+
+def page_section(uid: str, which: str, form: Optional[dict] = None, picks: Optional[set] = None, error: str = "") -> Optional[bytes]:
+    """Formulaire d'une section, avec les épisodes qu'elle prendrait. `form` : ce qui vient d'être
+    saisi (bouton « Voir les épisodes »), sinon la section telle qu'elle est."""
+    entry = next((x for x in entries() if x.get("uuid") == uid), None)
+    old = entry.get("sections", []) if entry else []
+    if not entry or not (which == "nouvelle" or which.isdigit() and int(which) < len(old)):
+        return None
+    index = None if which == "nouvelle" else int(which)
+    cache = feeds(entry)
+    if form is None and index is not None:
+        s = old[index]
+        form = {"title": s["title"], "include": ", ".join(s.get("include", [])), "exclude": ", ".join(s.get("exclude", []))}
+    elif form is None:
+        # Les mots écartés par toutes les autres sections (bandes-annonces…) valent sûrement ici
+        common = [w for w in (sources(entry)[0].get("exclude") or [])
+                  if all(w in s.get("exclude", []) for s in sources(entry))]
+        form = {"title": "", "include": "", "exclude": ", ".join(common)}
+    if "after" not in form:
+        if index is None:   # avant la section « reste », qui se met d'habitude en dernier
+            before = [s for s in old if not s.get("others")]
+            form["after"] = folder_name(before[-1]) if before else ""
+        else:
+            form["after"] = folder_name(old[index - 1]) if index else ""
+    new, section = draft_section(entry, index, form, cache, picks)
+    here = next(i for i, s in enumerate(new["sections"]) if s is section)
+    rest = bool(section.get("others"))
+    state = sections_state(entry)
+    shows = {}
+    for s in sources(entry):
+        shows.setdefault(update.source_key(s), []).append(s["title"])
+    source = ""
+    if index is None and len(shows) > 1:
+        opts = "".join(f'<option value="{i}"{" selected" if form.get("source") == str(i) else ""}>{e(cache[update.source_key(s)][0] or s["title"])}</option>'
+                       for i, s in enumerate(old) if s["title"] == shows[update.source_key(s)][0])
+        source = f'<label for="source">Podcast<select id="source" name="source">{opts}</select></label>'
+    split = ('<label>Titre de la section pour les autres épisodes'
+             f'<input name="rest" value="{e(form.get("rest") or "Autres histoires")}" required></label>' if not old else "")
+    others = [s for i, s in enumerate(old) if i != index]
+    places = '<option value="">En premier</option>' + "".join(
+        f'<option value="{e(folder_name(s))}"{" selected" if folder_name(s) == form["after"] else ""}>Après « {e(s["title"])} »</option>' for s in others)
+    place = f'<label for="after">Place dans le menu<select id="after" name="after">{places}</select></label>' if old else ""
+    fields = "" if rest else f"""<label>Prendre les titres contenant (mots séparés par des virgules)<input name="include" value="{e(form.get('include', ''))}"></label>
+<label>Sauf les titres contenant<input name="exclude" value="{e(form.get('exclude', ''))}"></label>
+<div class="actions"><button name="do" value="test" formnovalidate>Voir les épisodes</button></div>"""
+
+    lists = ""
+    eps = update.fetch(section, cache)[2]
+    if rest:
+        n = len(selection(new, cache)[here])
+        lists = f"<p>Cette section reçoit tous les épisodes qu'aucune autre ne prend : {plural(n, 'épisode')} aujourd'hui.</p>"
+    else:
+        was = selection(entry, cache)
+        now = selection(new, cache)[here]
+        owner, have = {}, set()
+        for i, s in enumerate(sources(entry)):
+            if update.source_key(s) == update.source_key(section):
+                have |= set(files_by_key(update.source_dir(s, DATA)))
+                for key in was[i]:
+                    owner.setdefault(key, (i, s))
+        for name in {folder_name(s) for s in new["sections"]} | set(entry.get("old_folders", [])):
+            have |= set(files_by_key(DATA / SET_ASIDE / name))   # gardé de côté : il reviendra
+        # « hand » : coché à la main, à garder si les mots-clés changent
+        matched = {title_key(x["title"]) for x in update.by_words(section, eps)}
+        spare = {title_key(x["title"]) for x in spare_episodes(entry, cache, was)}
+
+        def row(x: dict, checked: bool) -> str:
+            key = title_key(x["title"])
+            i, s = owner.get(key, (None, None))
+            tag = ""
+            if s is not None and i != index and old:
+                tag = f' <span class="tag">{"vient de" if checked else "dans"} « {e(s["title"])} »</span>'
+            elif s is None and key not in spare and checked:
+                tag = ' <span class="tag">déjà dans un autre pack, ou exclu</span>'
+            if checked and key not in have:
+                tag += ' <span class="tag">à télécharger</span>'
+            return (f'<li><label class="check"><input type="checkbox" name="{"pick" if key in matched else "hand"}" value="{episode_id(key)}"{" checked" if checked else ""}>'
+                    f'<span>{e(x["title"])}{tag}</span></label><time>{e(feed_date(x))}</time></li>')
+
+        inside, outside, seen_keys = [], [], set()
+        for x in eps:
+            key = title_key(x["title"])
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            if key in now:
+                inside.append(row(x, True))
+            # Ceux d'un thème ne sont pas proposés : on les prend par un mot-clé, ou depuis leur page
+            elif key in spare or key in owner and (owner[key][0] == index or not is_theme(owner[key][1])):
+                outside.append(row(x, False))
+        newest = max((x["timestamp"] for x in eps), default=0)
+        lists = f'<input type="hidden" name="seen" value="{newest}"><h2>{plural(len(inside), "épisode")} dans cette section</h2>'
+        lists += (f'<p>Décoche ceux que tu ne veux pas ici.</p><ul class="rows">{"".join(inside)}</ul>' if inside
+                  else "<p>Donne des mots-clés, ou coche des épisodes ci-dessous.</p>")
+        if outside:
+            lists += (f'<details{"" if inside else " open"}><summary>Ajouter à la main <span>{plural(len(outside), "épisode")}</span></summary>'
+                      f'<ul class="rows">{"".join(outside)}</ul></details>')
+    remove = (f'<h2>Supprimer</h2><div class="actions"><a class="button" href="/section-supprimer/{uid}/{index}">Supprimer cette section</a></div>'
+              if index is not None and len(old) > 1 else "")
+    title = "Nouvelle section" if index is None else old[index]["title"]
+    save = "" if lock_text() else '<button class="primary" name="do" value="save">Enregistrer la section</button>'
+    return layout(title, f"""<section class="narrow"><p><a href="/sections/{uid}">Sections de {e(entry["title"])}</a></p><h1>{e(title)}</h1>
+{f'<p class="notice" role="alert">{e(error)}</p>' if error else ''}{'' if save else '<p class="notice">Une mise à jour est en cours : tu pourras enregistrer quand elle sera finie.</p>'}
+<form method="post" class="stack"><input type="hidden" name="state" value="{state}">
+<label>Titre, lu à voix haute par la boîte<input name="title" value="{e(form.get('title', ''))}" required></label>
+{source}{split}{place}{fields}<div>{lists}</div><div class="actions">{save}<a class="button" href="/sections/{uid}">Annuler</a></div></form>{remove}</section>""", "packs")
+
+
+def page_section_remove(uid: str, which: str) -> Optional[bytes]:
+    entry = next((x for x in entries() if x.get("uuid") == uid), None)
+    if not entry or not which.isdigit() or int(which) >= len(entry.get("sections", [])):
+        return None
+    index, cache = int(which), feeds(entry)
+    section, new = entry["sections"][index], without_section(entry, int(which), cache)
+    titles = {folder_name(s): s["title"] for s in new["sections"]}
+    leaving = [(a, b) for a, b in plan_moves(entry, new, cache) if a.parent.name == folder_name(section) and a.parent.parent == DATA]
+    where: dict = {}
+    for a, b in leaving:
+        where.setdefault(titles.get(b.parent.name) if b.parent.parent == DATA else None, []).append(mp3_info(a)["title"])
+    text = ""
+    for name, eps in sorted(where.items(), key=lambda x: x[0] is None):
+        go = "ira" if len(eps) == 1 else "iront"
+        head = f"{plural(len(eps), 'épisode')} {go} dans « {name} »" if name else f"{plural(len(eps), 'épisode')} ne {'sera' if len(eps) == 1 else 'seront'} plus dans le pack"
+        text += f'<details><summary>{e(head)}</summary><ul class="rows">{"".join(f"<li>{e(t)}</li>" for t in eps)}</ul></details>'
+    form = "" if lock_text() else button(f"/section-supprimer/{uid}/{index}", "Supprimer la section", {"state": sections_state(entry)}, "primary")
+    return layout("Supprimer", f"""<section class="narrow"><h1>Supprimer « {e(section['title'])} » ?</h1>
+<p>Aucun fichier n'est effacé : ceux qui sortent du pack sont gardés sur le NAS, et reviendront si une section les reprend.</p>{text}
+<div class="actions">{form}<a class="button" href="/section/{uid}/{index}">Annuler</a></div></section>""", "packs")
 
 
 def page_remove(uid: str) -> Optional[bytes]:
@@ -1035,6 +1484,12 @@ class Handler(BaseHTTPRequestHandler):
         elif parts[0] == "extrait" and len(parts) == 2:
             if wav := intro_file(unquote(parts[1])):
                 return self.send_audio(wav, "audio/wav")
+        elif parts[0] == "sections" and len(parts) == 2:
+            page = page_sections(parts[1])
+        elif parts[0] == "section" and len(parts) == 3:
+            page = page_section(*parts[1:])
+        elif parts[0] == "section-supprimer" and len(parts) == 3:
+            page = page_section_remove(*parts[1:])
         elif parts[0] == "retirer" and len(parts) == 2:
             page = page_remove(parts[1])
         elif parts == ["journal"]:
@@ -1063,6 +1518,19 @@ class Handler(BaseHTTPRequestHandler):
             return {"radiofrance": show_id, "nom": re.sub(r"<[^>]+>", "", title)}
         return {"rss": url}
 
+    @staticmethod
+    def preview_section(uid: str, which: str, form: dict, picks: set) -> Optional[bytes]:
+        """« Voir les épisodes » : ce que prennent les mots-clés, plus ce qui est coché à la main."""
+        entry = next((x for x in entries() if x.get("uuid") == uid), None)
+        if not entry or not (which == "nouvelle" or which.isdigit() and int(which) < len(entry.get("sections", []))):
+            return None
+        cache = feeds(entry)
+        new, section = draft_section(entry, None if which == "nouvelle" else int(which), form, cache)
+        matched = {title_key(x["title"]) for x in update.by_words(section, update.fetch(section, cache)[2])}
+        # Un épisode retiré à la main (« Ranger dans », exclu, décoché) ne revient pas par un mot-clé
+        matched -= update.title_keys(section, update.MOVED, update.EXCLUDED)
+        return page_section(uid, which, form, picks | {episode_id(k) for k in matched})
+
     def same_origin(self) -> bool:
         """Refuse un formulaire envoyé depuis un autre site (la session Authelia suivrait)."""
         site = self.headers.get("Sec-Fetch-Site")
@@ -1075,7 +1543,8 @@ class Handler(BaseHTTPRequestHandler):
         size = int(self.headers.get("Content-Length") or 0)
         if size > 100_000:
             raise Refused("Formulaire trop long.")
-        form = {k: v[0] for k, v in parse_qs(self.rfile.read(size).decode()).items()}
+        fields = parse_qs(self.rfile.read(size).decode(), max_num_fields=5000)
+        form = {k: v[0] for k, v in fields.items()}
         if not self.same_origin():
             return self.reply(page_message("Refusé", "Cette demande vient d'un autre site."), 403)
         path = urlsplit(self.path).path
@@ -1111,6 +1580,24 @@ class Handler(BaseHTTPRequestHandler):
             if parts[0] == "exclure":
                 return self.redirect(f"/pack/{parts[1]}")
             return self.redirect(f"/episode/{parts[1]}/{target}/{parts[3]}")
+        if len(parts) == 3 and parts[0] == "section":
+            form.setdefault("after", "")   # parse_qs ignore les champs vides : « En premier »
+            uid, which = parts[1:]
+            by_hand = set(fields.get("hand", []))
+            if form.get("do") != "save":
+                page = self.preview_section(uid, which, form, by_hand)
+            else:
+                picks = by_hand | set(fields.get("pick", []))
+                try:
+                    save_section(uid, None if which == "nouvelle" else int(which) if which.isdigit() else -1, form, picks)
+                    return self.redirect(f"/sections/{uid}")
+                except Refused as err:
+                    page = page_section(uid, which, form, picks, str(err))
+            if page:
+                return self.reply(page)
+        if len(parts) == 3 and parts[0] == "section-supprimer" and parts[2].isdigit():
+            change_sections(parts[1], form.get("state", ""), lambda entry, cache: without_section(entry, int(parts[2]), cache))
+            return self.redirect(f"/sections/{parts[1]}")
         if path == "/remettre-episode":
             if not form.get("section", "").isdigit():
                 raise Refused("Cette section n'existe pas.")
