@@ -40,6 +40,7 @@ from mutagen.id3 import ID3
 from mutagen.mp3 import MP3
 from PIL import Image, ImageOps
 
+import download_podcast
 import update
 from download_podcast import (
     filter_episodes, get_show_id, match_key, normalize,
@@ -521,6 +522,44 @@ def feeds(entry: dict) -> dict:
                 raise Refused(f"Impossible de lire ce podcast : {err}")
         out[key] = _feeds[key][1]
     return out
+
+
+_shows: dict = {}   # source → (nom, page) du podcast
+
+
+def apple_page(title: str, feed: str) -> str:
+    """La page Apple Podcasts d'un flux. Celle qu'annoncent les flux eux-mêmes est parfois morte."""
+    query = urlencode({"term": title, "country": "fr", "media": "podcast", "limit": 25})
+    with urllib.request.urlopen(f"https://itunes.apple.com/search?{query}", timeout=10) as resp:
+        found = json.load(resp)["results"]
+    return next((x.get("collectionViewUrl", "") for x in found if x.get("feedUrl") == feed), "")
+
+
+def podcast_page(source: dict, cache: dict) -> tuple:
+    """(nom, adresse) du podcast d'une source. Sans adresse si elle n'est pas connue."""
+    key = update.source_key(source)
+    if key not in _shows:
+        name = update.fetch(source, cache)[0] or source["title"]
+        try:
+            if key[0] == "rss":
+                url = apple_page(name, key[1])
+            else:
+                show = download_podcast.api_get(f"/shows/{key[1]}")["data"]["shows"]
+                name, url = show["title"].strip(), show.get("path") or ""
+        except Exception:   # le lien est un confort : la page s'affiche sans lui, et on réessaiera
+            return name, ""
+        _shows[key] = name, url if urlsplit(url).scheme in ("http", "https") else ""
+    return _shows[key]
+
+
+def source_line(section: dict, cache: dict) -> str:
+    """« Source : … », en tête de la page d'une section."""
+    name, url = podcast_page(section, cache)
+    host = "Radio France" if "radiofrance" in section else "flux RSS"
+    link = f'<a href="{e(url)}" target="_blank" rel="noopener">{e(name)}</a>' if url else e(name)
+    picky = any(section.get(k) for k in ("include", "exclude", "manual", "others", update.MOVED, update.EXCLUDED))
+    return (f"<p>Source : podcast {link} ({host})."
+            + ("" if picky else " Tous ses épisodes sont pris, les champs de mots-clés peuvent rester vides.") + "</p>")
 
 
 def selection(entry: dict, cache: dict) -> list:
@@ -1397,6 +1436,7 @@ def page_section(uid: str, which: str, form: Optional[dict] = None, picks: Optio
     save = "" if lock_text() else '<button class="primary" name="do" value="save">Enregistrer la section</button>'
     return layout(title, f"""<section class="narrow"><p><a href="/sections/{uid}">Sections de {e(entry["title"])}</a></p><h1>{e(title)}</h1>
 {f'<p class="notice" role="alert">{e(error)}</p>' if error else ''}{'' if save else '<p class="notice">Une mise à jour est en cours : tu pourras enregistrer quand elle sera finie.</p>'}
+{'' if source else source_line(section, cache)}
 <form method="post" class="stack"><input type="hidden" name="state" value="{state}">
 <label>Titre, lu à voix haute par la boîte<input name="title" value="{e(form.get('title', ''))}" required></label>
 {source}{split}{place}{fields}<div>{lists}</div><div class="actions">{save}<a class="button" href="/sections/{uid}">Annuler</a></div></form>{remove}</section>""", "packs")
