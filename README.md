@@ -93,7 +93,7 @@ Le script pose deux questions :
 2. **Question du menu** (Entrée = "Quelle histoire veux-tu écouter ?")
 
 **Images générées :**
-- Couverture du pack : `title.png` en 640×480, l'image affichée par la boîte, et `cover.png` en 512×512, la pochette carrée déclarée dans `metadata.json`, comme le fait Telmi Sync. Sans texte. Elle reprend le `title.png` du dossier source s'il existe, sinon la pochette du premier épisode.
+- Couverture du pack : `title.png` en 640×480, l'image affichée par la boîte, et `cover.png` en 512×512, la pochette carrée déclarée dans `metadata.json`, comme le fait Telmi Sync. Sans texte. Pour un podcast découpé en sections, c'est l'image officielle du flux (gardée dans `.couvertures/`, à supprimer pour la rafraîchir). Sinon, elle reprend le `title.png` du dossier source s'il existe, ou la pochette du premier épisode. Les images carrées ne sont pas étirées : elles sont centrées, et les côtés remplis par leurs bords floutés.
 - Images d'épisodes : 640×480, avec le titre en cartouche blanc en bas
 
 Le pack est généré dans un dossier `<nom>_pack/` et zippé en `<nom>.zip` dans le même répertoire.

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Optional
 
 from mutagen.id3 import ID3
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 # Chemins propres à la machine : les valeurs par défaut sont celles du Mac, les variables
 # d'environnement TELMI_* servent ailleurs (conteneur Docker sur Harbour, voir Dockerfile).
@@ -141,22 +141,36 @@ def _wrap_text(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFon
     return lines
 
 
+# À augmenter quand l'aspect des packs change : update.py refait alors une fois tous les packs.
+LOOK = 2
+
+
+def fit_image(cover_data: Optional[bytes], size: tuple) -> Image.Image:
+    """L'image entière, sans la déformer, centrée dans `size`. Ce qui reste (les côtés, pour une
+    pochette carrée sur l'écran 4:3 de la boîte) est rempli par ses propres bords, floutés."""
+    if not cover_data:
+        return Image.new("RGB", size, (180, 180, 180))
+    img = Image.open(io.BytesIO(cover_data)).convert("RGB")
+    inside = ImageOps.contain(img, size, Image.LANCZOS)
+    if inside.size == tuple(size):
+        return inside
+    # Le flou se calcule en petit : même résultat, bien plus vite
+    small = (size[0] // 8, size[1] // 8)
+    out = ImageOps.fit(img, small, Image.LANCZOS).filter(ImageFilter.GaussianBlur(5)).resize(size, Image.BICUBIC)
+    out.paste(inside, ((size[0] - inside.width) // 2, (size[1] - inside.height) // 2))
+    return out
+
+
 def make_cover_image(cover_data: Optional[bytes], output_path: Path, size: tuple = IMAGE_SIZE) -> None:
-    if cover_data:
-        img = Image.open(io.BytesIO(cover_data)).convert("RGB").resize(size, Image.LANCZOS)
-    else:
-        img = Image.new("RGB", size, (180, 180, 180))
-    img.save(output_path, "PNG")
+    fit_image(cover_data, size).save(output_path, "PNG")
 
 
 def make_image(cover_data: Optional[bytes], title: str, output_path: Path) -> None:
     w, h = IMAGE_SIZE
 
-    if cover_data:
-        img = Image.open(io.BytesIO(cover_data)).convert("RGB").resize(IMAGE_SIZE, Image.LANCZOS)
-    else:
-        img = Image.new("RGB", IMAGE_SIZE, (180, 180, 180))
-
+    img = Image.new("RGB", IMAGE_SIZE, "white")
+    # L'image tient au-dessus du cartouche : dessous, il en cacherait le bas
+    img.paste(fit_image(cover_data, (w, h - int(h * CARTOUCHE_RATIO))), (0, 0))
     draw = ImageDraw.Draw(img)
 
     cartouche_h = int(h * CARTOUCHE_RATIO)
@@ -166,11 +180,13 @@ def make_image(cover_data: Optional[bytes], title: str, output_path: Path) -> No
     draw.rectangle([(0, cartouche_y), (w, h)], fill="white")
     draw.line([(0, cartouche_y), (w, cartouche_y)], fill=(200, 200, 200), width=2)
 
-    font = _load_font(32)
-    lines = _wrap_text(draw, title, font, w - 40)
-
-    line_height = draw.textbbox((0, 0), "Ag", font=font)[3] + 4
-    total_h = line_height * len(lines) - 4
+    for font_size in range(32, 15, -2):   # un titre long est écrit plus petit
+        font = _load_font(font_size)
+        lines = _wrap_text(draw, title, font, w - 40)
+        line_height = draw.textbbox((0, 0), "Ag", font=font)[3] + 4
+        total_h = line_height * len(lines) - 4
+        if total_h <= cartouche_h - 8:
+            break
     y = cartouche_y + (cartouche_h - total_h) / 2
 
     for line in lines:
@@ -274,17 +290,19 @@ LATEST_TITLE = "Nouveautés"
 
 
 def build_grouped_pack(sections: list, out_base: Path, pack_title: str, menu_question: str,
-                       pack_uuid: Optional[str] = None, version: int = 1, latest: int = 0) -> Path:
+                       pack_uuid: Optional[str] = None, version: int = 1, latest: int = 0,
+                       cover: Optional[Path] = None) -> Path:
     """Comme build_pack, mais regroupe plusieurs dossiers de MP3 dans un même pack : on choisit
     d'abord la section, puis l'épisode. `sections` est une liste de (titre, dossier), dans l'ordre
     du menu. Le pack et le ZIP sont créés dans out_base. Avec `latest` > 0, une section
     « Nouveautés » en tête du menu reprend les `latest` épisodes les plus récents, toutes sections
-    confondues (sans dupliquer leurs fichiers)."""
-    return _build(sections, True, out_base, pack_title, menu_question, pack_uuid, version, latest)
+    confondues (sans dupliquer leurs fichiers). `cover` : image du pack, sinon celle de la première
+    section."""
+    return _build(sections, True, out_base, pack_title, menu_question, pack_uuid, version, latest, cover)
 
 
 def _build(sections: list, grouped: bool, out_base: Path, pack_title: str, menu_question: str,
-           pack_uuid: Optional[str], version: int, latest: int = 0) -> Path:
+           pack_uuid: Optional[str], version: int, latest: int = 0, cover: Optional[Path] = None) -> Path:
     # Extraction des métadonnées
     section_episodes = []
     for section_title, input_dir in sections:
@@ -336,7 +354,10 @@ def _build(sections: list, grouped: bool, out_base: Path, pack_title: str, menu_
     # Images
     print("\nGénération des images...")
     source_title_png = sections[0][1] / "title.png"
-    if source_title_png.exists():
+    if cover:
+        pack_cover = cover.read_bytes()
+        print("  Couverture : celle du podcast")
+    elif source_title_png.exists():
         pack_cover = source_title_png.read_bytes()
         print(f"  Couverture : title.png trouvé dans le dossier source")
     else:

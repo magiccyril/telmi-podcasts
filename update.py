@@ -26,6 +26,7 @@ Format d'une entrée de podcasts.json :
               posé par --intro ou le backoffice : tout ce qui le précède (les pubs) est coupé
   added_titles, moved_titles, excluded_titles   (posés par le backoffice) choix par épisode,
               qui passent avant include / exclude
+  look        présentation du pack à sa dernière génération (generate_pack.LOOK)
   rebuild     (posé par le backoffice) refaire le pack même sans nouvel épisode
   uuid        identifiant fixe du pack : Telmi le reconnaît d'une génération à l'autre
   version     dernière version générée (0 = jamais générée), incrémentée à chaque génération
@@ -45,11 +46,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+from PIL import Image
+
 from download_podcast import (
     assign_stems, dedupe_episodes, download_file, episode_order, filter_episodes, find_existing, get_show_id, normalize, pick_show_interactively,
     radiofrance_episodes, rss_episodes, safe_folder_name, sync_folder, title_key,
 )
-from generate_pack import DEFAULT_QUESTION, build_grouped_pack, build_pack, pack_slug
+from generate_pack import DEFAULT_QUESTION, build_grouped_pack, build_pack, pack_slug, LOOK
 from intro import cut_manually, save_reference, trim_by_witnesses, trim_folder
 
 ROOT = Path(__file__).parent
@@ -150,6 +153,35 @@ def fetch(entry: dict, cache: dict):
         else:
             cache[key] = radiofrance_episodes(entry["radiofrance"], entry["title"])
     return cache[key]
+
+
+COVERS = ".couvertures"   # images officielles des podcasts découpés en sections
+
+
+def show_cover(entry: dict, cache: dict, data: Path) -> Optional[Path]:
+    """L'image officielle du podcast, pour un pack dont toutes les sections en viennent. Sinon le
+    pack prendrait celle de sa première section, donc d'un épisode ou d'une saison. Téléchargée
+    une seule fois : supprimer le fichier pour la rafraîchir."""
+    sections = entry["sections"]
+    if len(sections) < 2 or len({source_key(s) for s in sections}) != 1:
+        return None
+    path = data / COVERS / f"{entry['uuid']}.img"
+    if not path.is_file():
+        _, url, _ = fetch(sections[0], cache)
+        if not url:
+            return None
+        path.parent.mkdir(exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        try:
+            download_file(url, tmp)
+            with Image.open(tmp) as img:
+                img.load()
+            os.replace(tmp, path)
+        except Exception as e:
+            print(f"  Couverture du podcast non disponible : {e}")
+            tmp.unlink(missing_ok=True)
+            return None
+    return path
 
 
 def source_dir(source: dict, data: Path) -> Path:
@@ -583,18 +615,22 @@ def run(args) -> None:
             changed = changed or len(retouched([d for _, d, _ in synced], zip_path))
         # Épisode rangé, exclu ou remis au backoffice : rien ne le montre dans les dossiers
         changed = changed or int(bool(entry.get("rebuild")))
-        if not changed and zip_path.exists() and entry["version"] and not args.force:
+        restyled = entry.get("look", 1) != LOOK
+        if not changed and not restyled and zip_path.exists() and entry["version"] and not args.force:
             print(f"  À jour.")
             continue
 
-        print(f"  {changed} épisode(s) nouveau(x) ou modifié(s), génération du pack…")
+        if restyled and not changed:
+            print("  Nouvelle présentation, génération du pack…")
+        else:
+            print(f"  {changed} épisode(s) nouveau(x) ou modifié(s), génération du pack…")
         version = entry["version"] + 1
         question = entry.get("question", DEFAULT_QUESTION)
         try:
             if sections:
                 build_grouped_pack([(t, d.resolve()) for t, d, _ in synced], args.data.resolve(),
                                    title, question, pack_uuid=entry["uuid"], version=version,
-                                   latest=entry.get("latest", 0))
+                                   latest=entry.get("latest", 0), cover=show_cover(entry, cache, args.data))
             else:
                 build_pack(synced[0][1].resolve(), title, question,
                            pack_uuid=entry["uuid"], version=version)
@@ -602,7 +638,7 @@ def run(args) -> None:
             print(f"  Erreur de génération : {e}")
             failed.append(title)
             continue
-        entry["version"] = version
+        entry["version"], entry["look"] = version, LOOK
         save_config(load_config_merge(entry))
         built.append(zip_path)
 
@@ -643,6 +679,7 @@ def load_config_merge(updated: dict) -> list:
     for entry in entries:
         if entry.get("uuid") == updated["uuid"]:
             entry["version"] = updated["version"]
+            entry["look"] = updated["look"]
             entry.pop("rebuild", None)
     return entries
 
