@@ -75,6 +75,12 @@ button:disabled { opacity: .5; cursor: default; }
 .covers img { display: block; border-radius: 10px; background: var(--line); object-fit: cover; }
 .stack .covers label { display: grid; grid-template-columns: auto auto; justify-content: start; align-items: center; gap: 6px 10px; }
 .covers label span { grid-column: 2; }
+.pick { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; border: 0; padding: 0; margin: 0; }
+.pick legend { padding: 0 0 8px; }
+.pick .covers { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
+.pick .covers label { align-content: start; overflow-wrap: anywhere; }
+.pick details .covers { margin-top: 12px; }
+.pick canvas { width: 160px; height: auto; border-radius: 10px; }
 progress { width: 100%; height: 10px; accent-color: var(--accent); }
 small { color: var(--soft); }
 .rows .check { flex: 1; align-items: flex-start; }

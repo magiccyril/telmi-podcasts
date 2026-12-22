@@ -196,11 +196,25 @@ def fetch(entry: dict, cache: dict):
 COVERS = ".couvertures"   # images officielles des podcasts découpés en sections
 
 
+def chosen_cover(entry: dict, data: Path) -> Optional[Path]:
+    """L'image choisie au backoffice : `cover` est alors le nom d'un fichier de .couvertures/."""
+    name = entry.get("cover")
+    if not name or name == "podcast":
+        return None
+    path = data / COVERS / Path(name).name
+    if path.is_file():
+        return path
+    print(f"  Pochette choisie introuvable : {path}")
+    return None
+
+
 def show_cover(entry: dict, cache: dict, data: Path) -> Optional[Path]:
     """L'image officielle du podcast, pour un pack dont toutes les sections en viennent, ou un pack
     simple qui la demande (`"cover": "podcast"`). Sinon le pack prendrait celle de sa première
     section, donc d'un épisode ou d'une saison. Téléchargée une seule fois : supprimer le fichier
-    pour la rafraîchir."""
+    pour la rafraîchir. Une image choisie au backoffice passe avant tout."""
+    if chosen := chosen_cover(entry, data):
+        return chosen
     sections = entry.get("sections")
     if sections is None:
         if entry.get("cover") != "podcast":

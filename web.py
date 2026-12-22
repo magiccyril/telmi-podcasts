@@ -30,6 +30,7 @@ import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from email import message_from_bytes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
@@ -37,7 +38,7 @@ from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 from mutagen.id3 import ID3
 from mutagen.mp3 import MP3
-from PIL import Image
+from PIL import Image, ImageOps
 
 import update
 from download_podcast import (
@@ -56,6 +57,7 @@ ALERT_DAYS = 7
 ALERT_MAX = 6                        # épisodes à ranger listés sur l'accueil, par section
 STATIC = {"/style.css": ("web.css", "text/css; charset=utf-8"),
           "/cut.js": ("cut.js", "text/javascript; charset=utf-8"),
+          "/cover.js": ("cover.js", "text/javascript; charset=utf-8"),
           "/card.js": ("card.js", "text/javascript; charset=utf-8")}
 CARDS = ".cartes.json"               # cartes SD déjà synchronisées : nom, date, version des packs
 
@@ -977,7 +979,8 @@ def thumbnail(uid: str) -> Optional[bytes]:
     entry = next((x for x in entries() + removed_entries() if x.get("uuid") == uid), None)
     if not entry:
         return None
-    path = DATA / f"{pack_slug(entry['title'])}_pack" / "cover.png"
+    # Une pochette choisie se voit tout de suite, sans attendre que le pack soit refait
+    path = update.chosen_cover(entry, DATA) or DATA / f"{pack_slug(entry['title'])}_pack" / "cover.png"
     if not path.is_file():
         path = update.source_dir(sources(entry)[0], DATA) / "title.png"
     if not path.is_file():
@@ -987,6 +990,11 @@ def thumbnail(uid: str) -> Optional[bytes]:
     out = io.BytesIO()
     img.save(out, "JPEG", quality=82)
     return out.getvalue()
+
+
+def cover_url(entry: dict) -> str:
+    """Le navigateur garde les vignettes une heure : l'adresse change avec la pochette."""
+    return f"/cover/{entry['uuid']}?" + urlencode({"v": f"{entry.get('version', 0)}-{entry.get('cover', '')}"})
 
 
 # --- Pages ---
@@ -1079,7 +1087,7 @@ def page_home() -> bytes:
             when = f"Pack du {day(datetime.fromtimestamp(st.st_mtime), hour=False)}".replace("du hier", "d'hier").replace("du aujourd", "d'aujourd")
         else:
             when = "Pas encore téléchargé"
-        return (f'<li><a href="/pack/{entry["uuid"]}"><img src="/cover/{entry["uuid"]}" alt="" loading="lazy">'
+        return (f'<li><a href="/pack/{entry["uuid"]}"><img src="{e(cover_url(entry))}" alt="" loading="lazy">'
                 f'<strong>{e(entry["title"])}</strong><span>{plural(n, "épisode")}</span><span>{e(when)}</span></a></li>')
 
     with ThreadPoolExecutor(8) as pool:
@@ -1148,7 +1156,7 @@ def page_pack(uid: str) -> Optional[bytes]:
         + f'<a class="button" href="/sections/{uid}">Sections</a>'
         + f'<a class="button" href="/titres/{uid}">Titres et pochette</a>'
         + f'<a class="button" href="/retirer/{uid}">Retirer</a>')
-    body = (f'<section class="pack-head"><img src="/cover/{uid}" alt=""><div><h1>{e(entry["title"])}</h1>'
+    body = (f'<section class="pack-head"><img src="{e(cover_url(entry))}" alt=""><div><h1>{e(entry["title"])}</h1>'
             f'<p>{plural(total, "épisode")}, version {entry.get("version", 0)}, source : {e(", ".join(origin))}</p>'
             f'<div class="actions">{actions}</div></div></section>{note}<section>{"".join(blocks)}</section>{intro_block(entry, all_infos)}')
     return layout(entry["title"], body, "packs")
@@ -1505,6 +1513,7 @@ def page_search(query: str) -> bytes:
 
 
 _thumbnails: dict = {}
+DECODE = threading.Semaphore(2)
 
 
 def remote_thumbnail(url: Optional[str]) -> Optional[bytes]:
@@ -1513,13 +1522,17 @@ def remote_thumbnail(url: Optional[str]) -> Optional[bytes]:
     if url not in _thumbnails:
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=20) as resp:
-                img = Image.open(io.BytesIO(resp.read(20_000_000))).convert("RGB")
+                data = resp.read(20_000_000)
+            with DECODE:   # une pochette de 3000 × 3000 prend 27 Mo une fois ouverte
+                img = Image.open(io.BytesIO(data))
+                img.draft("RGB", (240, 240))
+                img = img.convert("RGB")
+                img.thumbnail((240, 240))
         except Exception:
             return None
-        img.thumbnail((240, 240))
         out = io.BytesIO()
         img.save(out, "JPEG", quality=82)
-        if len(_thumbnails) > 50:
+        if len(_thumbnails) > 200:
             _thumbnails.clear()
         _thumbnails[url] = out.getvalue()
     return _thumbnails[url]
@@ -1582,30 +1595,118 @@ def page_preview(params: dict, error: str = "") -> bytes:
 <h2>{plural(len(kept), 'épisode')} sur {len(eps)}</h2><ol class="rows">{rows}</ol>{more}</section>""", "ajouter")
 
 
+MAX_COVERS = 24
+
+
+def cover_options(entry: dict, cache: dict, kept: list) -> list:
+    """[(clé, adresse, légende, vient d'un épisode)] : les images des podcasts du pack, puis celles
+    de ses épisodes, du plus récent au plus ancien. La page ne renvoie que la clé, jamais d'adresse."""
+    found, seen = [], set()
+
+    def add(url, text, episode):
+        if url and url not in seen:
+            seen.add(url)
+            found.append((hashlib.sha1(url.encode()).hexdigest()[:12], url, text, episode))
+    shows = {update.source_key(s): s for s in sources(entry)}
+    for key, source in shows.items():
+        add(update.fetch(source, cache)[1], "Pochette du podcast" if len(shows) == 1 else source["title"], False)
+    for x in sorted(kept, key=lambda x: x["timestamp"], reverse=True):
+        add(x["image_url"], short_title(x["title"], entry.get("title_cut")), True)
+    return found
+
+
+def kept_episodes(entry: dict, cache: dict) -> list:
+    return [x for s, chosen in zip(sources(entry), map(set, selection(entry, cache)))
+            for x in update.fetch(s, cache)[2] if title_key(x["title"]) in chosen]
+
+
+def option_image(uid: str, key: str) -> Optional[str]:
+    entry = next((x for x in entries() if x.get("uuid") == uid), None)
+    if not entry:
+        return None
+    cache = feeds(entry)
+    return next((o[1] for o in cover_options(entry, cache, kept_episodes(entry, cache)) if o[0] == key), None)
+
+
+def cover_picker(entry: dict, options: list) -> str:
+    uid = entry["uuid"]
+
+    def option(value, src, text, checked=False):
+        return (f'<label><input type="radio" name="cover" value="{value}"{" checked" if checked else ""}>'
+                f'<img src="{e(src)}" alt="" width="120" height="120" loading="lazy"><span>{e(text)}</span></label>')
+    shows = "".join(option(k, f"/pochette/{uid}/{k}", text) for k, _, text, episode in options if not episode)
+    episodes = [o for o in options if o[3]]
+    more = "".join(option(k, f"/pochette/{uid}/{k}", text) for k, _, text, _ in episodes[:MAX_COVERS])
+    if more:
+        rest = f"<p>Les {MAX_COVERS} plus récentes.</p>" if len(episodes) > MAX_COVERS else ""
+        more = f'<details><summary>Prendre l\'image d\'un épisode</summary>{rest}<div class="covers">{more}</div></details>'
+    auto = ('<label class="check"><input type="radio" name="cover" value="auto"><span>Revenir au choix automatique</span></label>'
+            if entry.get("cover") not in (None, "podcast") else "")
+    return (f'<fieldset class="pick"><legend>Pochette du pack</legend><div class="covers">'
+            f'{option("keep", cover_url(entry), "Garder celle-ci", True)}{shows}</div>{more}{auto}'
+            f'<label>Ou importer une image<input type="file" name="file" accept="image/jpeg,image/png,image/webp">'
+            f'<span id="file-note">Carrée de préférence. Elle passe avant le choix du dessus.</span></label>'
+            f'<canvas id="preview" hidden></canvas></fieldset>')
+
+
+def clean_cover(data: bytes) -> bytes:
+    """Une image reçue, refaite en JPEG de taille raisonnable : rien d'autre n'arrive sur le NAS."""
+    try:
+        with DECODE:
+            img = Image.open(io.BytesIO(data), formats=("JPEG", "PNG", "WEBP"))
+            if img.width * img.height > 50_000_000:
+                raise Refused("Cette image est trop grande. Réduis-la, puis recommence.")
+            img = ImageOps.exif_transpose(img)
+            if "A" in img.getbands() or "transparency" in img.info:   # fond transparent : blanc
+                img = img.convert("RGBA")
+                white = Image.new("RGBA", img.size, "white")
+                img = Image.alpha_composite(white, img)
+            img = img.convert("RGB")
+            img.thumbnail((1200, 1200), Image.LANCZOS)
+            out = io.BytesIO()
+            img.save(out, "JPEG", quality=92)
+    except Refused:
+        raise
+    except Exception:
+        raise Refused("Ce fichier n'est pas une image JPEG, PNG ou WebP lisible.")
+    return out.getvalue()
+
+
+def fetch_cover(url: str) -> bytes:
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=20) as resp:
+            return resp.read(20_000_000)
+    except Exception:
+        raise Refused("Cette pochette n'a pas pu être téléchargée. Réessaie, ou importe une image.")
+
+
 def page_titles(uid: str) -> Optional[bytes]:
     """Réglages d'un pack déjà ajouté : texte à retirer des titres, et pochette."""
     entry = next((x for x in entries() if x.get("uuid") == uid), None)
     if not entry:
         return None
     cache = feeds(entry)
-    kept = [x for s, chosen in zip(sources(entry), selection(entry, cache))
-            for x in update.fetch(s, cache)[2] if title_key(x["title"]) in set(chosen)]
+    kept = kept_episodes(entry, cache)
     cut = ", ".join(entry.get("title_cut", []))
     found = common_ending([x["title"] for x in kept]) if not cut else ""
     hint = f"<p>Presque tous les titres finissent par « {e(found)} ».</p>" if found else ""
-    cover = ""
-    if not entry.get("sections"):
-        source = {k: entry[k] for k in ("radiofrance", "rss") if k in entry}
-        kept.sort(key=lambda x: x["timestamp"], reverse=True)
-        cover = cover_choice(source, next(iter(cache.values()))[1], kept, entry.get("cover") or "episode")
+    cover = cover_picker(entry, cover_options(entry, cache, kept))
     busy = lock_text()
     end = ('<p class="notice">Une mise à jour est en cours : tu pourras enregistrer quand elle sera finie.</p>' if busy
-           else '<div class="actions"><button class="primary">Enregistrer</button></div>')
+           else '<div class="actions"><button class="primary" id="save">Enregistrer</button></div>')
     return layout("Titres et pochette", f"""<section class="narrow"><p><a href="/pack/{uid}">{e(entry["title"])}</a></p>
-<h1>Titres et pochette</h1><form method="post" action="/titres/{uid}" class="stack">{hint}{cut_field(cut)}{cover}{end}</form></section>""", "packs")
+<h1>Titres et pochette</h1><form method="post" action="/titres/{uid}" enctype="multipart/form-data" class="stack">{hint}{cut_field(cut)}{cover}{end}</form></section><script src="/cover.js" defer></script>""", "packs")
 
 
-def save_titles(uid: str, cut: list, cover: str) -> None:
+def save_titles(uid: str, cut: list, cover: str, file: bytes = b"") -> None:
+    image = b""
+    if file:
+        image = clean_cover(file)
+    elif cover not in ("", "keep", "auto"):
+        url = option_image(uid, cover)
+        if not url:
+            raise Refused("Cette pochette n'est plus proposée. Recharge la page.")
+        image = clean_cover(fetch_cover(url))
     try:
         with update.UpdateLock(DATA), CONFIG_LOCK:
             current = entries()
@@ -1616,10 +1717,16 @@ def save_titles(uid: str, cut: list, cover: str) -> None:
             entry.pop("title_cut", None)
             if cut:
                 entry["title_cut"] = cut
-            if not entry.get("sections"):
+            if image:
+                name = f"{uid}-{hashlib.sha1(image).hexdigest()[:8]}.jpg"
+                path = DATA / update.COVERS / name
+                path.parent.mkdir(exist_ok=True)
+                tmp = path.with_suffix(".tmp")
+                tmp.write_bytes(image)
+                os.replace(tmp, path)
+                entry["cover"] = name
+            elif cover == "auto":
                 entry.pop("cover", None)
-                if cover == "podcast":
-                    entry["cover"] = "podcast"
             if entry != before:
                 if entry.get("version"):
                     entry["rebuild"] = True
@@ -1633,6 +1740,9 @@ def page_message(title: str, text: str) -> bytes:
 
 
 # --- Serveur ---
+
+MAX_UPLOAD = 1_000_000   # comme client_max_body_size du vhost ; cover.js réduit l'image avant
+
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "telmi-podcasts"
@@ -1782,6 +1892,9 @@ class Handler(BaseHTTPRequestHandler):
         elif parts == ["pochette"]:
             if img := feed_cover(params):
                 return self.reply(img, ctype="image/jpeg", cache="private, max-age=600")
+        elif parts[0] == "pochette" and len(parts) == 3:
+            if img := remote_thumbnail(option_image(*parts[1:])):
+                return self.reply(img, ctype="image/jpeg", cache="private, max-age=3600")
         elif parts[0] == "titres" and len(parts) == 2:
             page = page_titles(parts[1])
         if page is None:
@@ -1824,9 +1937,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def post(self):
         size = int(self.headers.get("Content-Length") or 0)
-        if size > 100_000:
-            raise Refused("Formulaire trop long.")
-        fields = parse_qs(self.rfile.read(size).decode(), max_num_fields=5000)
+        kind = self.headers.get("Content-Type", "")
+        upload = kind.startswith("multipart/form-data") and self.path.startswith("/titres/")
+        if size > (MAX_UPLOAD if upload else 100_000):
+            self.close_connection = True   # le reste de l'envoi n'est pas lu
+            raise Refused("Cette image est trop lourde : 1 Mo au plus." if upload else "Formulaire trop long.")
+        body, file = self.rfile.read(size), b""
+        if upload:
+            fields = {}
+            for part in message_from_bytes(f"Content-Type: {kind}\r\n\r\n".encode() + body).walk():
+                name = part.get_param("name", header="Content-Disposition")
+                if name == "file":
+                    file = part.get_payload(decode=True) or b""
+                elif name:
+                    fields.setdefault(name, []).append((part.get_payload(decode=True) or b"").decode())
+        else:
+            fields = parse_qs(body.decode(), max_num_fields=5000)
         form = {k: v[0] for k, v in fields.items()}
         if not self.same_origin():
             return self.reply(page_message("Refusé", "Cette demande vient d'un autre site."), 403)
@@ -1893,7 +2019,7 @@ class Handler(BaseHTTPRequestHandler):
             remove_intro(form.get("uuid", ""), form.get("ref", ""))
             return self.redirect(f"/pack/{form['uuid']}#pub")
         if len(parts) == 2 and parts[0] == "titres":
-            save_titles(parts[1], cut_words(form), form.get("cover", ""))
+            save_titles(parts[1], cut_words(form), form.get("cover", ""), file)
             return self.redirect(f"/pack/{parts[1]}")
         if path == "/retirer":
             move_entry(form.get("uuid", ""), restore=False)
