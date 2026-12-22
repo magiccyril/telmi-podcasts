@@ -33,6 +33,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import sys
 import tempfile
 import unicodedata
@@ -129,7 +130,10 @@ def load_config() -> list:
 
 
 def save_config(entries: list) -> None:
-    CONFIG.write_text(json.dumps(entries, ensure_ascii=False, indent=2) + "\n")
+    # Remplacement atomique : le backoffice (web.py) lit ce fichier à tout moment
+    tmp = CONFIG.with_name(f".{CONFIG.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(entries, ensure_ascii=False, indent=2) + "\n")
+    os.replace(tmp, CONFIG)
 
 
 def fetch(entry: dict, cache: dict):
@@ -393,6 +397,8 @@ def main() -> None:
     # Fichiers modifiables par le groupe : le Mac (SMB, compte cyril) et Harbour (NFS, compte
     # media) écrivent dans le même dossier, dont le groupe commun est media
     os.umask(0o002)
+    # Arrêt du conteneur : sortir proprement, pour retirer le verrou et l'épisode à moitié écrit
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("Mise à jour interrompue."))
     parser = argparse.ArgumentParser(description="Met à jour les packs Telmi déclarés dans podcasts.json")
     parser.add_argument("names", nargs="*", help="ne traiter que les packs dont le titre contient ces mots")
     parser.add_argument("--dry-run", action="store_true", help="afficher les épisodes retenus sans rien télécharger")

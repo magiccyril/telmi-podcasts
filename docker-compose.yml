@@ -1,5 +1,9 @@
 # Stack Harbour : ce dépôt est monté en sous-module dans homelab (host-harbour/telmi-podcasts).
 # Un push de homelab qui déplace le sous-module reconstruit l'image et recrée le conteneur.
+networks:
+  proxy:
+    external: true
+
 services:
   telmi-podcasts:
     build: .
@@ -20,3 +24,35 @@ services:
     # Pics pendant les conversions ffmpeg et la synthèse vocale ; rien d'autre le reste du temps
     mem_limit: 1g
     cpus: 2
+
+  # Backoffice : packs, journaux, ajout et retrait de podcasts, mise à jour à la demande.
+  # Aucune authentification propre : joignable seulement par swag, derrière Authelia
+  # (vhost telmi.subdomain.conf dans homelab). Ne pas publier de port.
+  web:
+    build: .
+    container_name: telmi-podcasts-web
+    command: ["python3", "web.py", "--host", "0.0.0.0", "--port", "8080"]
+    restart: unless-stopped
+    init: true
+    user: "1000:1000"
+    networks:
+      - proxy
+    environment:
+      TZ: Europe/Paris
+      # Seulement pour afficher l'heure de la prochaine mise à jour : garder celle du dessus
+      TELMI_HOUR: "05:00"
+    volumes:
+      - /mnt/truenas/stories/telmi:/data
+    # Une mise à jour lancée depuis la page tourne dans ce conteneur-ci : mêmes limites, et le
+    # temps de l'arrêter proprement (elle retire son verrou)
+    mem_limit: 1g
+    cpus: 2
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/sante', timeout=4)"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

@@ -22,7 +22,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
-COPY *.py nightly.sh ./
+COPY *.py web.css nightly.sh ./
 RUN chmod +x nightly.sh
 
 CMD ["./nightly.sh"]

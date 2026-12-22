@@ -134,6 +134,10 @@ ssh harbour docker exec -it telmi-podcasts python3 update.py --add
 
 Un verrou (`.update.lock` dans le dossier de données) empêche le Mac et Harbour de tourner en même temps. Il ne reste au Mac que la copie sur les cartes SD (`--install`).
 
+### Backoffice
+
+`web.py` sert une page web sur Harbour (`https://telmi.18ruedivona.fr`, derrière Authelia) : packs et épisodes, résultat des mises à jour, pubs non coupées, ajout ou retrait d'un podcast, mise à jour à la demande. Retirer un podcast arrête son suivi sans effacer ses fichiers, et on peut le remettre. Pour l'essayer sur le Mac : `python3 web.py --data <dossier>`, puis <http://127.0.0.1:8080>.
+
 ### Ajouter un podcast
 
 ```bash
@@ -154,7 +158,34 @@ python3 update.py --intro 32 nicolas --from <fichier.mp3>  # … ou dans un autr
 
 Les 5 secondes de générique sont enregistrées dans `intros/` et déclarées dans `podcasts.json` (`"intro"`). Dans chaque épisode, déjà téléchargé ou futur, le générique est recherché dans les 3 premières minutes et tout ce qui précède est coupé. Si le générique n'est pas trouvé, l'épisode reste intact et le script le signale (⚠). Les pubs au milieu d'un épisode ne sont pas traitées.
 
-### Installer sur la carte SD sans Telmi Sync
+### Synchroniser une Miyoo (carte SD)
+
+À faire depuis le Mac, une carte à la fois. Harbour prépare les packs chaque nuit ; il ne reste que la copie.
+
+1. **Préparer** : éteindre la console, mettre sa carte SD dans le Mac, et vérifier que le partage du NAS est monté (Finder → ⌘K → `smb://192.168.81.12/Media`).
+2. **Sauvegarder la carte** avant la première synchronisation, puis après chaque ajout de packs par Telmi Sync, et avant de toucher à Telmi OS. Les packs Lunii convertis n'existent que sur les cartes et dans ces copies. Un dossier par carte, sur le NAS :
+
+   ```bash
+   rsync -rlt --exclude='.DS_Store' --exclude='._*' /Volumes/NOM_DE_LA_CARTE/ "/Volumes/Media/stories/sauvegarde-sd/PRENOM/"
+   ```
+3. **Vérifier la place libre** : les 17 packs font environ 14 Go (décembre 2026). Une nouvelle version est copiée en entier avant que l'ancienne soit effacée : garder au moins 4 Go libres, en plus de la taille des packs pas encore présents sur la carte.
+4. **Copier**, avec le nom de la carte affiché dans le Finder (`BOOTFS` en octobre 2026) :
+
+   ```bash
+   python3 ~/Code/telmi-podcasts/update.py --install /Volumes/NOM_DE_LA_CARTE
+   ```
+
+   Le script cherche d'abord les nouveaux épisodes (moins d'une minute s'il n'y en a pas), puis copie les packs absents ou plus récents. Pour n'en copier que certains, ajouter des mots de leur titre : `… --install /Volumes/NOM_DE_LA_CARTE bestioles odyssees`.
+5. **Éjecter** la carte depuis le Finder, puis la remettre dans la console.
+6. **Vérifier** : ouvrir un pack mis à jour, lancer un épisode, et regarder qu'aucun pack n'apparaît en double.
+
+En cas de problème :
+
+- « Une mise à jour tourne déjà » : Harbour ou le backoffice est en train de travailler. Attendre la fin et relancer.
+- Copie interrompue (carte retirée, plus de place) : relancer la même commande, elle reprend proprement.
+- Pack en double : l'un des deux a un autre `uuid` (ancien pack de Telmi Sync). Le supprimer à la main dans `Stories/`.
+
+### Ce que fait `--install`
 
 `--install <racine de la carte>` copie dans `Stories/` chaque pack absent de la carte, ou dont la version locale est plus récente. Les dossiers prennent le nom que leur donnerait Telmi Sync (`<catégorie>_<âge>_<titre>_<uuid>`). L'ancienne version (même `uuid`) est supprimée, même si le titre a changé. Les histoires qui ne viennent pas de ce projet ne sont pas touchées.
 

@@ -25,6 +25,17 @@ Le dépôt est monté en sous-module dans homelab (`host-harbour/telmi-podcasts`
 - `TELMI_FONT` : police du cartouche. Helvetica n'existe que sur macOS, d'où Liberation Sans Bold dans le conteneur ;
 - `TELMI_TTS_CACHE` : cache des voix. Dans le conteneur, `/data/.cache/tts`. La clé ne dépend que du nom du modèle et du texte, donc le cache du Mac s'y recopie tel quel.
 
+### Backoffice — web.py, web.css
+
+Second service du `docker-compose.yml` (`telmi-podcasts-web`), même image. Bibliothèque standard seulement (`http.server`), pages rendues côté serveur, sans JavaScript. Il importe `update.py` au lieu de recopier sa logique.
+
+- **Aucune authentification** : c'est Authelia devant (vhost `telmi.*` dans homelab). Les POST d'un autre site sont refusés (`same_origin`). Les adresses de flux doivent être en http(s), car `urllib` lirait aussi `file://`.
+- **Il ne supprime jamais un MP3 ni un pack.** Retirer un pack déplace son entrée de `podcasts.json` vers `podcasts.retires.json`, uuid compris.
+- Une mise à jour lancée depuis la page est un `update.py` en sous-processus, avec le même verrou et un journal `logs/update-AAAA-MM-JJ-HHMMSS.log`.
+- Les résumés et « À regarder » (7 jours) viennent de **l'analyse du texte des journaux** (`parse_log`) : changer un `print` d'`update.py`, `intro.py` ou `download_podcast.py` peut la casser. Une pub signalée disparaît quand le tag `telmi_intro` du MP3 n'indique plus « introuvable ».
+- Limite connue : les nouveaux épisodes d'une source sans générique (« Encore une histoire ») gardent leur pub sans être signalés.
+- `update.py` écrit `podcasts.json` par remplacement atomique et sort proprement sur SIGTERM (verrou retiré).
+
 Si le dossier n'existe pas, `update.py` **s'arrête** au lieu de le créer. Partage non monté = `/Volumes/Media` absent : créer le dossier ferait écrire les MP3 sur le disque local sans qu'on le voie. Pour monter le partage : Finder → ⌘K → `smb://192.168.81.12/Media`.
 
 Une entrée de `podcasts.json` décrit **un pack**, pas un podcast :
@@ -291,6 +302,7 @@ telmi-podcasts/
 ├── update.py                 # Met à jour tous les packs de podcasts.json (point d'entrée habituel)
 ├── podcasts.json             # Ancien emplacement : la configuration vit sur le NAS (à supprimer après migration)
 ├── Dockerfile, docker-compose.yml, nightly.sh, requirements.txt  # mise à jour nocturne sur Harbour
+├── web.py, web.css           # Backoffice (service web du docker-compose)
 ├── generate_pack.py          # Génère un pack Telmi depuis un dossier MP3 (build_pack)
 ├── download_podcast.py       # Télécharge les épisodes (Radio France ou RSS), filtre par titre
 ├── intro.py                  # Coupe les pubs avant le générique (détection audio)
