@@ -22,6 +22,7 @@ REF_SECONDS = 5
 SUITE_SECONDS = 20    # générique et ce qui suit, pour les épisodes qui commencent en plein milieu
 THRESHOLD = 0.8      # corrélation : ~1 sur le générique, ~0,5 ailleurs
 MARGIN = 0.3        # on coupe un peu avant le générique, pour ne pas en rogner le début
+NO_AD = "manuel 0 "  # début du tag d'un épisode vérifié à l'écoute, sans pub
 TAG = "telmi_intro"  # TXXX posé sur chaque MP3 examiné, pour ne pas le refaire
 
 
@@ -159,9 +160,13 @@ class Intros:
 
 
 def _mark(mp3: Path, value: str) -> None:
+    add_tag(mp3, TAG, value)
+
+
+def add_tag(mp3: Path, name: str, value: str) -> None:
     before = mp3.stat()
     tags = ID3(mp3)
-    tags.add(TXXX(encoding=3, desc=TAG, text=[value]))
+    tags.add(TXXX(encoding=3, desc=name, text=[value]))
     tags.save(mp3)
     # Le son n'a pas changé : garder la date, sinon update.py régénérerait le pack (retouched)
     try:
@@ -264,6 +269,14 @@ def measure_ad(mp3: Path, witnesses: list) -> tuple:
     return max(good), values
 
 
+def ad_missed(mp3: Path) -> bool:
+    try:
+        mark = str(ID3(mp3)[f"TXXX:{TAG}"].text[0])
+    except Exception:
+        return False
+    return "introuvable" in mark or "non mesurée" in mark
+
+
 def _tagged(mp3: Path) -> bool:
     try:
         return ID3(mp3).get(f"TXXX:{TAG}") is not None
@@ -293,6 +306,25 @@ def trim_by_witnesses(folder: Path, get_witnesses, indent: str = "  ") -> tuple:
     return trimmed, unresolved
 
 
+def find_offset(old: Path, new: Path, expected: float, length: float, tolerance: float) -> Optional[float]:
+    """Où commence `old` dans `new`, si c'est bien vers `expected` s et que la suite y est décalée
+    d'autant jusqu'à la fin (rien d'inséré au milieu). `length` : durée de l'épisode sans pub."""
+    offsets = []
+    for i, share in enumerate((0, .3, .6, .93)):
+        t = 2 + share * (length - 10)
+        ref = _features(_decode(old, start=t, duration=REF_SECONDS))
+        begin = max(0.0, expected + t - tolerance - 1)
+        hay = _decode(new, start=begin, duration=REF_SECONDS + 2 * (tolerance + 1))
+        score, pos = _best_match(hay, ref)
+        if score >= THRESHOLD:
+            offsets.append(begin + pos - t)
+        elif i in (0, 3):   # le début et la fin sont indispensables
+            return None
+    if len(offsets) < 3 or max(offsets) - min(offsets) > 0.5 or abs(offsets[0] - expected) > tolerance:
+        return None
+    return offsets[0]
+
+
 def cut_manually(mp3: Path, start: float) -> None:
     """Coupe tout ce qui précède `start` (le début du contenu, repéré à l'écoute)."""
     trim_file(mp3, max(0.0, start - MARGIN))
@@ -301,4 +333,4 @@ def cut_manually(mp3: Path, start: float) -> None:
 
 def mark_no_ad(mp3: Path) -> None:
     """Vérifié à l'écoute : pas de pub. L'épisode n'est plus signalé ni examiné."""
-    _mark(mp3, "manuel 0 pas de pub")
+    _mark(mp3, f"{NO_AD}pas de pub")

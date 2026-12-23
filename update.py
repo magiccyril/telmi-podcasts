@@ -61,7 +61,8 @@ from download_podcast import (
     radiofrance_episodes, rss_episodes, safe_folder_name, sync_folder, title_key,
 )
 from generate_pack import DEFAULT_QUESTION, build_grouped_pack, build_pack, pack_slug, LOOK
-from intro import cut_manually, save_reference, trim_by_witnesses, trim_folder
+from intro import ad_missed, cut_manually, save_reference, trim_by_witnesses, trim_folder
+from lengths import Budget, repair
 
 ROOT = Path(__file__).parent
 # MP3 et packs : dataset TrueNAS tank/media/stories, vu par le partage SMB « Media » sur le Mac,
@@ -361,7 +362,8 @@ class Witnesses:
 
 
 def sync_source(source: dict, args, cache: dict, indent: str = "  ", skip: Optional[set] = None,
-                order: Optional[str] = None, ads: Optional[str] = None, ad_ctx: Optional[dict] = None):
+                order: Optional[str] = None, ads: Optional[str] = None, ad_ctx: Optional[dict] = None,
+                long_ctx: Optional[dict] = None):
     """Télécharge les épisodes d'une source (un pack simple ou une section) dans son dossier et
     coupe les pubs si un générique est connu. `skip` : titres à ignorer (section « reste »).
     Renvoie (dossier, nombre de fichiers ajoutés ou modifiés), ou None si la source n'a rien donné."""
@@ -393,6 +395,7 @@ def sync_source(source: dict, args, cache: dict, indent: str = "  ", skip: Optio
         return out_dir, len(missing)
 
     changed = sync_folder(episodes, out_dir, cover)
+    cut, unresolved = None, []   # cut(dossier) : coupe la pub du début, refaite sur un épisode retéléchargé
     if source.get("intro"):
         refs = [CONFIG_DIR / r for r in intro_refs(source)]
         for ref in refs:
@@ -401,12 +404,20 @@ def sync_source(source: dict, args, cache: dict, indent: str = "  ", skip: Optio
         refs = [ref for ref in refs if ref.is_file()]
         if refs:
             changed += trim_folder(out_dir, refs, indent)
+            cut = lambda folder: trim_folder(folder, refs, indent)
     elif source.get("ads", ads) == "witness" and ad_ctx is not None:
-        trimmed, unresolved = trim_by_witnesses(
-            out_dir, lambda: ad_ctx["witnesses"].get(ad_ctx["feed"] or source, cache, ad_ctx["avoid"]), indent)
+        cut = lambda folder: trim_by_witnesses(
+            folder, lambda: ad_ctx["witnesses"].get(ad_ctx["feed"] or source, cache, ad_ctx["avoid"]), indent)
+        trimmed, unresolved = cut(out_dir)
         changed += trimmed
-        if unresolved:
-            ad_ctx["alerts"].append((ad_ctx["pack"], source["title"], out_dir, unresolved))
+    if long_ctx is not None:
+        fixed, stuck = repair(dedupe_episodes(assign_stems(episodes)), out_dir, cut, long_ctx["budget"], indent)
+        changed += fixed
+        if stuck:
+            long_ctx["alerts"].append((long_ctx["pack"], source["title"], stuck))
+        unresolved = [name for name in unresolved if ad_missed(out_dir / name)]   # réglés entre-temps
+    if unresolved:
+        ad_ctx["alerts"].append((ad_ctx["pack"], source["title"], out_dir, unresolved))
     return out_dir, changed
 
 
@@ -634,6 +645,8 @@ def run(args) -> None:
     built, failed = [], []
     to_sort = []  # (pack, section « reste », nombre d'épisodes à ranger)
     witnesses = Witnesses()
+    budget = Budget()
+    long_alerts: list = []  # (pack, section, fichiers restés trop longs malgré les retéléchargements)
     ad_alerts: list = []  # (pack, section, dossier, fichiers dont la pub n'a pas été mesurée)
 
     for entry in entries_todo:
@@ -649,6 +662,7 @@ def run(args) -> None:
                 avoid |= {ep["title"] for ep in select_episodes(src, eps)}
             feed = {"rss": entry["witness_rss"]} if entry.get("witness_rss") else None
             ad_ctx = {"witnesses": witnesses, "feed": feed, "avoid": avoid, "alerts": ad_alerts, "pack": title}
+        long_ctx = {"budget": budget, "alerts": long_alerts, "pack": title}
         try:
             if sections:
                 synced = []
@@ -658,7 +672,8 @@ def run(args) -> None:
                     # Alerte seulement pour ce qui arrive après le premier téléchargement
                     known = source_dir(section, args.data).is_dir()
                     result = sync_source(section, args, cache, indent="     ", skip=skip,
-                                         order=entry.get("order"), ads=entry.get("ads"), ad_ctx=ad_ctx)
+                                         order=entry.get("order"), ads=entry.get("ads"), ad_ctx=ad_ctx,
+                                         long_ctx=long_ctx)
                     if result:
                         synced.append((section["title"], *result))
                         if section.get("others") and not section.get("quiet") and known and result[1]:
@@ -668,7 +683,7 @@ def run(args) -> None:
                             if n:
                                 to_sort.append((title, section["title"], n))
             else:
-                result = sync_source(entry, args, cache, ad_ctx=ad_ctx)
+                result = sync_source(entry, args, cache, ad_ctx=ad_ctx, long_ctx=long_ctx)
                 synced = [(title, *result)] if result else []
         except Exception as e:
             print(f"  Erreur de lecture de la source : {e}")
@@ -722,6 +737,14 @@ def run(args) -> None:
                 print(f"  {pack} › {section} : {name}")
                 print(f"    python3 update.py --cut <seconde du début de l'histoire> \"{folder / name}\"")
         print("  Puis : python3 update.py \"<pack>\"")
+    if long_alerts:
+        print("\n" + "=" * 40)
+        print("Annonce possible, épisode plus long que prévu : à écouter depuis le backoffice.")
+        for pack, section, names in long_alerts:
+            for name in names:
+                print(f"  {pack} › {section} : {name}")
+    if budget.waiting:
+        print(f"\n{budget.waiting} épisode(s) trop long(s) à retélécharger à la prochaine mise à jour.")
     if to_sort:
         print("\n" + "=" * 40)
         print("Épisodes non classés (aucun mot-clé ne les prévoit), à ranger dans un thème si besoin :")

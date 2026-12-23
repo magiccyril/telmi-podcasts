@@ -47,7 +47,7 @@ Second service du `docker-compose.yml` (`telmi-podcasts-web`), même image. Bibl
 - **Il ne supprime jamais un MP3 ni un pack.** Retirer un pack déplace son entrée de `podcasts.json` vers `podcasts.retires.json`, uuid compris.
 - Une mise à jour lancée depuis la page est un `update.py` en sous-processus, avec le même verrou et un journal `logs/update-AAAA-MM-JJ-HHMMSS.log`.
 - Les résumés et « À regarder » (7 jours) viennent de **l'analyse du texte des journaux** (`parse_log`) : changer un `print` d'`update.py`, `intro.py` ou `download_podcast.py` peut la casser. Une pub signalée disparaît quand le tag `telmi_intro` du MP3 n'indique plus « introuvable ».
-- Limite connue : les nouveaux épisodes d'une source sans générique (« Encore une histoire ») gardent leur pub sans être signalés.
+- Les nouveaux épisodes d'une source sans générique (« Encore une histoire ») passent par le contrôle de durée (`lengths.py`), qui les remplace ou les signale « Annonce possible ».
 - `update.py` écrit `podcasts.json` par remplacement atomique et sort proprement sur SIGTERM (verrou retiré).
 - **Mémoire** : le conteneur est limité à 1 Go. Ne jamais garder les pochettes de tout un pack (614 Mo pour Wild : `update.py` tué le 2026-12-22, verrou resté en place). `_build` les relit une par une. Un journal qui s'arrête net, sans erreur : chercher `oom-kill` dans `journalctl -k` sur Harbour.
 
@@ -79,6 +79,15 @@ Quand un pack est filtré, sa couverture (`title.png`) vient de l'épisode reten
 - **Épisode qui commence en plein générique.** La plateforme livre certains épisodes sans pub et amputés du début du générique (3 s pour la Grimm Académie, 10 s pour Wild), donc l'extrait de 5 s n'y est pas et l'épisode était signalé à tort. À côté de chaque `X.wav`, `X.suite.wav` contient les 20 s qui suivent le début du générique. Si l'extrait est introuvable, on cherche des morceaux de 5 s de cette suite en tête d'épisode : trouvés plus tôt que leur place normale, ils prouvent que l'épisode commence en plein générique, donc « pas de pub » et aucune coupe. Vérifié sur les 14 « introuvables » du NAS : 10 résolus (6 Grimm, 4 Wild), aucun faux positif sur les épisodes d'autres podcasts. ⚠️ Prendre la suite dans un épisode **récent** : celle de la saison 2 de la Grimm Académie ne reconnaît pas la saison 9.
 - **Ce qui est réexaminé** (`Intros.checked`) : seulement les épisodes sans tag, et les « introuvables » quand la liste des génériques ou leurs suites changent (empreinte `signature` dans le tag). Un épisode reconnu ou réglé à la main ne l'est plus jamais.
 - `_mark` garde la date du fichier : seule une vraie coupe fait régénérer le pack.
+
+**Annonces hors du début (`lengths.py`, 2026-12-23).** La durée du flux RSS est celle de l'épisode sans pub : un MP3 propre fait en général 0 à 1,5 s de plus. Le reste est le plus souvent inséré par la plateforme. Sur 5 épisodes vérifiés par podcast, la Grimm Académie (~65 s), Wild (~32 s) et « Encore une histoire » (~28 s) avaient une annonce **à la fin**, invisible pour `intro.py` ; l'écart médian de leurs autres fichiers est du même ordre.
+
+- Tous les épisodes RSS du pack sont contrôlés à chaque mise à jour, anciens compris, dans la limite de `TELMI_REPAIR_MINUTES` (60). L'épisode remplacé n'est pas gardé dans `.originaux`.
+- Une copie neuve n'est acceptée que si sa durée est à 3 s près celle du flux, par l'une de ces voies : aucune pub ; pub du début coupée par générique ou témoins ; sinon, épisode actuel retrouvé dans la copie avec un décalage constant (`find_offset`).
+- Tags : `telmi_intro` « duree … » sur un épisode remplacé, `telmi_duree` « essais secondes » sur un épisode encore trop long. « manuel 0 » (vérifié à l'écoute) n'est jamais retéléchargé.
+- ⚠️ Acast sert souvent la même annonce plusieurs fois de suite : réessayer un autre jour, pas en boucle.
+- ⚠️ Durées fausses dans le flux : certains Petit Lapin et « Tous au dojo » (Merci Rémi, +13 s). Plus court que prévu n'est jamais traité.
+- ⚠️ Un même titre peut désigner deux versions (« Pierrot et Poupouche réclament un chien », 363 et 294 s) : c'est la plus récente qui compte, comme dans `dedupe_episodes`.
 
 **État des pubs par podcast (relevé du 2026-10-17)** :
 
@@ -311,7 +320,7 @@ python3 download_podcast.py <URL> <dossier>   # URL + dossier de sortie personna
   Pierrot et Poupouche et Le Petit Nicolas restent des packs à part. Depuis le 2026-12-22, ils suivent **leur propre podcast** (plus complet : 64 et 72 épisodes, contre 14 et 7 repris dans « Encore une histoire »). Le Petit Nicolas a quatre sections, avec « Autres contes » en section « reste ». Leur générique n'y est pas celui de `intros/`, donc la pub se mesure par témoins (`"ads": "witness"`), pris dans « Encore une histoire » (`witness_rss`) :
   - leurs propres épisodes écartés ne conviennent pas : les chansons de Pierrot ont le même générique que les histoires, et l'annonce du Petit Nicolas n'a pas de pub ;
   - testé sur les 126 épisodes : pub coupée partout, dont 3 avec environ 2 s de trop ;
-  - 7 Pierrot gardent une annonce de spectacle de 31 s juste après la pub, à couper à la main.
+  - 37 épisodes gardaient d'autres annonces : remplacés le 2026-12-23, voir « Annonces hors du début ».
 - **Numérotation étendue le 2026-10-18** : « S4E01 », « S02E03 », « PART 1 » et « 1ère partie ». Quand le numéro est en tête (« EP01 Mystère au camping - Dimanche »), la série est le texte qui suit, jusqu'au premier séparateur (`_series_after`). Sinon, tous les « EP01 … » d'une section, comme Bolduc, ne formaient qu'une série. L'ordre de tous les packs existants a été comparé avant et après la modification : il est identique.
 - **Option `"order": "episode"`** (`episode_order`, `episode_number`). Chaque motif de numérotation donne une clé de série et un numéro. La clé, c'est le texte avant le numéro, la saison pour « S01 - EP08 », ou la liste entière pour « 10. … ». Chaque série est triée par numéro, puis placée à la position de son épisode le plus récent. Un tri global par numéro mélangerait les séries d'un même thème. `renumber_files` tourne à chaque synchronisation et renvoie le nombre de renommages, ajoutés au total « nouveau(x) ou modifié(s) » : un changement d'ordre régénère donc le pack. Activée le 2026-10-17 sur Les Bestioles, Mini vulgaire, Tina, la Grimm Académie, Belette et Ernest, Wild et Les Odyssées. La section Nouveautés reste triée par date (tag `TDRC`).
 - **Doublons du flux** (deux titres identiques à la ponctuation près) : `dedupe_episodes` ne garde que le premier. Depuis que `renumber_files` tourne à chaque lancement, ce fichier unique recevait tour à tour les deux numéros d'ordre, et Wild était régénéré à chaque fois.
@@ -343,6 +352,7 @@ telmi-podcasts/
 ├── generate_pack.py          # Génère un pack Telmi depuis un dossier MP3 (build_pack)
 ├── download_podcast.py       # Télécharge les épisodes (Radio France ou RSS), filtre par titre
 ├── intro.py                  # Coupe les pubs avant le générique (détection audio)
+├── lengths.py                # Remplace les épisodes plus longs que la durée du flux (annonces)
 ├── intros/                   # Extraits de générique de référence (WAV)
 ├── piper_models/
 │   ├── fr_FR-beatrice.onnx

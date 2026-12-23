@@ -234,6 +234,14 @@ def radiofrance_episodes(show_id: str, show_title: str = ""):
     return show_title, cover, episodes
 
 
+def seconds(text: Optional[str]) -> float:
+    """« 1:02:03 », « 10:12 » ou « 612 » en secondes ; 0 si la durée manque ou est illisible."""
+    try:
+        return float(sum(float(v) * 60 ** i for i, v in enumerate(reversed((text or "").strip().split(":")))))
+    except ValueError:
+        return 0.0
+
+
 def rss_episodes(feed_url: str):
     req = urllib.request.Request(feed_url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req) as resp:
@@ -262,6 +270,7 @@ def rss_episodes(feed_url: str):
             "timestamp": timestamp,
             "image_url": image_of(item) or channel_image,
             "audio": enclosure.get("url"),
+            "duration": seconds(item.findtext(f"{ITUNES_NS}duration")),
         })
     episodes.sort(key=lambda e: e["timestamp"], reverse=True)
     return (channel.findtext("title") or "").strip(), channel_image, episodes
@@ -467,6 +476,35 @@ def renumber_files(out_dir: Path, episodes: list) -> int:
     return renamed
 
 
+def fetch_episode(ep: Episode, mp3_path: Path) -> bool:
+    """Télécharge un épisode en MP3, avec sa pochette, son titre et sa date. False s'il n'a pas d'audio."""
+    audio_url = ep["audio"]() if callable(ep["audio"]) else ep["audio"]
+    if not audio_url:
+        return False
+    tmp_audio = mp3_path.with_name(f"_tmp_{mp3_path.stem[:8]}.audio")
+    tmp_img = tmp_audio.with_suffix(".jpg")
+    try:
+        download_file(audio_url, tmp_audio)
+        cover = None
+        if ep["image_url"]:
+            try:
+                download_file(ep["image_url"], tmp_img)
+                cover = tmp_img
+            except Exception:
+                pass
+        date_str = datetime.fromtimestamp(ep["timestamp"]).strftime("%Y-%m-%d")
+        convert_to_mp3(tmp_audio, mp3_path, ep["title"], date_str, cover)
+        return True
+    except BaseException:
+        # Y compris Ctrl-C : un MP3 à moitié écrit serait pris pour un épisode déjà
+        # téléchargé au lancement suivant, et ne serait jamais refait.
+        mp3_path.unlink(missing_ok=True)
+        raise
+    finally:
+        tmp_audio.unlink(missing_ok=True)
+        tmp_img.unlink(missing_ok=True)
+
+
 def sync_folder(episodes: list, out_dir: Path, cover_url: Optional[str] = None) -> int:
     """Télécharge dans out_dir les épisodes absents, renumérote, et renvoie le nombre de fichiers
     ajoutés ou renommés (le pack est à régénérer s'il est non nul).
@@ -489,42 +527,15 @@ def sync_folder(episodes: list, out_dir: Path, cover_url: Optional[str] = None) 
 
         print(f"[{idx}/{total}] {title} ({date_str})")
 
-        audio_url = ep["audio"]() if callable(ep["audio"]) else ep["audio"]
-        if not audio_url:
-            print(f"  → Pas d'audio disponible, épisode ignoré")
-            continue
-
         mp3_path = out_dir / f"{num}_{ep_stem(ep)}.mp3"
-        tmp_audio = out_dir / f"_tmp_{num}.audio"
-        tmp_img = out_dir / f"_tmp_{num}.jpg"
-
         try:
-            download_file(audio_url, tmp_audio)
-
-            cover = None
-            if ep["image_url"]:
-                try:
-                    download_file(ep["image_url"], tmp_img)
-                    cover = tmp_img
-                except Exception:
-                    pass
-
-            convert_to_mp3(tmp_audio, mp3_path, title, date_str, cover)
+            if not fetch_episode(ep, mp3_path):
+                print(f"  → Pas d'audio disponible, épisode ignoré")
+                continue
             print(f"  → {mp3_path.name}")
             new_count += 1
-        except BaseException as e:
-            # Y compris Ctrl-C : un MP3 à moitié écrit serait pris pour un épisode déjà
-            # téléchargé au lancement suivant, et ne serait jamais refait.
-            if mp3_path.exists():
-                mp3_path.unlink()
-            if not isinstance(e, Exception):
-                raise
+        except Exception as e:
             print(f"  → Erreur : {e}")
-        finally:
-            if tmp_audio.exists():
-                tmp_audio.unlink()
-            if tmp_img.exists():
-                tmp_img.unlink()
 
     # Toujours : l'ordre peut changer sans nouvel épisode (option « order »)
     renamed = renumber_files(out_dir, episodes)

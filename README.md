@@ -166,7 +166,13 @@ python3 update.py --intro 32 nicolas                   # générique à 32 s dan
 python3 update.py --intro 32 nicolas --from <fichier.mp3>  # … ou dans un autre épisode
 ```
 
-Les 5 secondes de générique sont enregistrées dans `intros/` et déclarées dans `podcasts.json` (`"intro"`). Dans chaque épisode, déjà téléchargé ou futur, le générique est recherché dans les 3 premières minutes et tout ce qui précède est coupé. Si le générique n'est pas trouvé, l'épisode reste intact et le script le signale (⚠). Un podcast peut avoir plusieurs génériques : relancer `--intro`, ou passer par le backoffice, en ajoute un. Un épisode qui commence en plein générique est reconnu comme sans pub. Les pubs au milieu d'un épisode ne sont pas traitées.
+Les 5 secondes de générique sont enregistrées dans `intros/` et déclarées dans `podcasts.json` (`"intro"`). Dans chaque épisode, déjà téléchargé ou futur, le générique est recherché dans les 3 premières minutes et tout ce qui précède est coupé. Si le générique n'est pas trouvé, l'épisode reste intact et le script le signale (⚠). Un podcast peut avoir plusieurs génériques : relancer `--intro`, ou passer par le backoffice, en ajoute un. Un épisode qui commence en plein générique est reconnu comme sans pub. 
+
+#### Annonces à la fin ou au milieu
+
+Pour un flux RSS, chaque mise à jour compare la durée des MP3 à celle qu'annonce le flux (`lengths.py`). Un épisode qui la dépasse de plus de 3 s contient sans doute une annonce : il est retéléchargé, sa pub du début est coupée, et il ne remplace l'ancien que si sa durée est la bonne. Les annonces changent d'un téléchargement à l'autre, donc deux essais sont faits par mise à jour. Au bout de dix, l'épisode est signalé « Annonce possible » au backoffice : à écouter, puis couper, ou « Il n'y a pas de pub » si c'est la durée du flux qui est fausse.
+
+Les retéléchargements s'arrêtent après 60 minutes et reprennent à la mise à jour suivante (`TELMI_REPAIR_MINUTES` pour changer).
 
 ### Synchroniser une Miyoo (carte SD)
 

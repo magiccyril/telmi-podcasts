@@ -47,7 +47,8 @@ from download_podcast import (
     safe_folder_name, search_shows, title_key,
 )
 from generate_pack import extract_date, extract_title, pack_slug, short_title
-from intro import SUITE_SECONDS, cut_manually, mark_no_ad, ref_id, save_reference, suite_path
+from intro import NO_AD, SUITE_SECONDS, cut_manually, mark_no_ad, ref_id, save_reference, suite_path
+from lengths import LENGTH_TAG, MAX_TRIES, parse_state
 
 DATA = update.DEFAULT_DATA
 REMOVED = "podcasts.retires.json"   # packs retirés, avec leur uuid : on peut les remettre
@@ -114,12 +115,15 @@ def mp3_info(path: Path) -> dict:
     if hit and hit[0] == key:
         return hit[1]
     try:
-        mark = ID3(path).get("TXXX:telmi_intro")
-        mark = str(mark.text[0]) if mark else ""
+        tags = ID3(path)
+        mark, state = (str(tags[k].text[0]) if k in tags else "" for k in ("TXXX:telmi_intro", f"TXXX:{LENGTH_TAG}"))
     except Exception:
-        mark = ""
+        mark = state = ""
+    tries, extra = parse_state(state)
     info = {"title": extract_title(path) or path.stem, "date": extract_date(path),
-            "ad_missed": "introuvable" in mark or "non mesurée" in mark, "mark": mark}
+            "ad_missed": "introuvable" in mark or "non mesurée" in mark, "mark": mark,
+            # Secondes en trop par rapport au flux, quand les retéléchargements n'y ont rien changé
+            "extra": extra if tries >= MAX_TRIES and not mark.startswith(NO_AD) else 0}
     _tags[path] = (key, info)
     return info
 
@@ -206,7 +210,7 @@ def parse_log(text: str) -> dict:
         elif "⚠ générique introuvable" in s:
             for name in s.split(" : ", 1)[-1].split(", "):
                 run["ads"].append((pack, section, name))
-        elif s.startswith("Pub non mesurée"):
+        elif s.startswith(("Pub non mesurée", "Annonce possible")):
             tail = "ads"
         elif s.startswith("Épisodes non classés"):
             tail = ""   # l'accueil le voit dans les dossiers
@@ -267,8 +271,9 @@ def alerts(all_runs: list, packs: list) -> list:
             seen.add(key)
             for n_src, src in enumerate(sources(entry)):
                 hit = next((f for f in mp3s(src) if match_key(f.stem) == key[1]), None)
-                if hit and mp3_info(hit)["ad_missed"]:
-                    out.append(("Pub non coupée", f"{mp3_info(hit)['title']} ({pack})",
+                if hit and (mp3_info(hit)["ad_missed"] or mp3_info(hit)["extra"]):
+                    kind = "Pub non coupée" if mp3_info(hit)["ad_missed"] else "Annonce possible"
+                    out.append((kind, f"{mp3_info(hit)['title']} ({pack})",
                                 f"/episode/{episode_url(entry['uuid'], n_src, hit)}"))
                     break
     for entry in packs:
@@ -1168,6 +1173,7 @@ def page_pack(uid: str) -> Optional[bytes]:
             rows = "".join(
                 f'<li><span><a href="/episode/{episode_url(uid, n_src, f)}">{e(i["title"])}</a>'
                 f'{" <span class=tag>Pub non coupée</span>" if i["ad_missed"] else ""}'
+                f'{" <span class=tag>Annonce possible</span>" if i["extra"] else ""}'
                 f'{" <span class=tag>À ranger</span>" if f in todo else ""}</span>'
                 f'<time>{e(short_date(i["date"]))}</time></li>' for f, i in zip(files, infos))
             filt = ""
@@ -1232,6 +1238,11 @@ def page_episode(uid: str, index: str, key: str) -> Optional[bytes]:
         note = "<p>Pub coupée à la main.</p>"
     elif "générique entamé" in mark:
         note = "<p>Pas de pub : l'épisode commence en plein générique.</p>"
+    elif mark.startswith("duree 0 "):
+        note = "<p>Pas de pub : l'épisode fait la durée annoncée par le podcast.</p>"
+    if info["extra"]:
+        note += (f'<p><span class="tag">Annonce possible</span> Cet épisode dure {info["extra"]:.0f} s de plus que prévu, même après '
+                 f'plusieurs téléchargements. Une annonce peut se trouver au début, au milieu ou à la fin.</p>')
     src = sources(entry)[int(index)]
     # Par défaut, comme les autres génériques du pack : partagé entre sections, ou non
     shared = len(sources(entry)) > 1 and any(s.get("intro") for s in sources(entry))
@@ -1250,7 +1261,7 @@ def page_episode(uid: str, index: str, key: str) -> Optional[bytes]:
         note += '<p><span class="tag">À ranger</span> Aucun thème ne prévoit cet épisode. <a href="#ranger">Le ranger</a></p>'
     elif waiting:
         note += f'<p><a href="/episode/{episode_url(uid, *waiting[0])}">Épisode suivant à ranger : {e(mp3_info(waiting[0][1])["title"])}</a></p>'
-    no_ad = button(f"/sans-pub/{base}", "Il n'y a pas de pub") if info["ad_missed"] else ""
+    no_ad = button(f"/sans-pub/{base}", "Il n'y a pas de pub") if info["ad_missed"] or info["extra"] else ""
     # L'adresse du son change avec le fichier : le navigateur ne rejoue pas l'ancienne version
     version = path.stat().st_mtime_ns
     if lock_text():
